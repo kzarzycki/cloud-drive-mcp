@@ -17,6 +17,7 @@ import {
   parseAllowedOrigins,
   type StorageBackend,
 } from "./types.ts";
+import { isWatchableDriveBackend, OverwriteWatcher, type OverwriteWatchMode, parseWatchMode } from "./watcher.ts";
 
 export interface HttpServerOptions {
   backend?: StorageBackend;
@@ -24,6 +25,9 @@ export interface HttpServerOptions {
   allowUnauthenticated?: boolean;
   allowedOrigins?: string[];
   maxBodyBytes?: number;
+  overwriteWatchMode?: OverwriteWatchMode;
+  overwriteWatchIntervalMs?: number;
+  overwriteWatchTtlMs?: number;
   host?: string;
   port?: number;
 }
@@ -89,12 +93,38 @@ export function createHttpServer(options: HttpServerOptions = {}): Server {
     console.warn("WARNING: cloud-drive-mcp HTTP server running WITHOUT authentication (ALLOW_UNAUTHENTICATED=true)");
   }
 
-  return createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const watchMode = options.overwriteWatchMode ?? parseWatchMode(process.env.OVERWRITE_WATCH_MODE);
+  const envWatchInterval = process.env.OVERWRITE_WATCH_INTERVAL_MS
+    ? Number(process.env.OVERWRITE_WATCH_INTERVAL_MS)
+    : undefined;
+  const envWatchTtl = process.env.OVERWRITE_WATCH_TTL_MS ? Number(process.env.OVERWRITE_WATCH_TTL_MS) : undefined;
+  let watcher: OverwriteWatcher | null = null;
+  if (watchMode !== "off") {
+    if (isWatchableDriveBackend(backend)) {
+      watcher = new OverwriteWatcher({
+        backend,
+        mode: watchMode,
+        intervalMs:
+          options.overwriteWatchIntervalMs ??
+          (envWatchInterval && Number.isFinite(envWatchInterval) ? envWatchInterval : undefined),
+        ttlMs: options.overwriteWatchTtlMs ?? (envWatchTtl && Number.isFinite(envWatchTtl) ? envWatchTtl : undefined),
+      });
+      watcher.start();
+    } else {
+      console.warn(
+        `INFO: OVERWRITE_WATCH_MODE=${watchMode} ignored because the active backend enforces preconditions natively or does not expose Drive changes.`,
+      );
+    }
+  }
+
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
       if (url.pathname === "/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok", server: "cloud-drive-mcp" }));
+        const payload: Record<string, unknown> = { status: "ok", server: "cloud-drive-mcp" };
+        if (watcher) payload.overwriteWatch = watcher.getStatus();
+        res.end(JSON.stringify(payload));
         return;
       }
 
@@ -141,6 +171,10 @@ export function createHttpServer(options: HttpServerOptions = {}): Server {
       }
     }
   });
+  if (watcher) {
+    server.on("close", () => watcher.stop());
+  }
+  return server;
 }
 
 export function startHttpServer(options: HttpServerOptions = {}): Promise<{ server: Server; url: string }> {

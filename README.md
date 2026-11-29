@@ -169,6 +169,16 @@ If you prefer a serverless deployment and are comfortable with Cloudflare termin
 
 Laptops and phones can keep syncing the same cloud folder natively alongside `cloud-drive-mcp` (Google Drive for Desktop, OneDrive, or FolderSync on Android). On macOS, pin the synced folder to **Available offline** (Drive for Desktop) or **Always keep on this device** (OneDrive) so Apple FileProvider does not leave remotely edited files as dataless placeholders (`EDEADLK` on CLI reads).
 
+### Optional: Detecting Non-MCP Blind Overwrites on Google Drive
+
+Because Google Drive v3 ignores `If-Match`, an offline desktop edit that uploads *after* an MCP write can silently replace the head revision. Set `OVERWRITE_WATCH_MODE` in `.env` to detect and recover those clashes automatically using Drive's global `changes.list` cursor (**1 API call per poll globally, 0 calls when idle**):
+
+- `OVERWRITE_WATCH_MODE=off` *(default)* — disabled.
+- `OVERWRITE_WATCH_MODE=log` — logs a structured JSON warning (`blind_overwrite_detected`) whenever a non-MCP revision drops a recent MCP edit's lines.
+- `OVERWRITE_WATCH_MODE=sidecar` — logs the warning **and** automatically saves the overwritten MCP content to `<name>.conflict-<utc>.<ext>` right next to the file.
+
+Tune with `OVERWRITE_WATCH_INTERVAL_MS` (default `60000`) and `OVERWRITE_WATCH_TTL_MS` (default `86400000`, 24h). Microsoft OneDrive/SharePoint already enforces `If-Match` natively and creates desktop conflict copies, so the watcher is only needed for Google Drive.
+
 ## Development
 
 ```bash
