@@ -17,7 +17,7 @@ import {
   type TreeEntry,
   validateMimeType,
 } from "../types.ts";
-import type { DriveChangesPage, DriveWriteRecord, WatchableDriveBackend } from "../watcher.ts";
+import type { DriveChangesPage, DriveRevisionInfo, DriveWriteRecord, WatchableDriveBackend } from "../watcher.ts";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
@@ -126,6 +126,76 @@ export class GoogleDriveBackend implements StorageBackend, WatchableDriveBackend
     const resource = (await res.json()) as DriveFileResource;
     const content = await this.downloadContent(resource, path, maxBytes);
     return { content, headRevisionId: resource.headRevisionId ?? "rev0" };
+  }
+
+  async resolveRelativePathById(fileId: string): Promise<string | null> {
+    const segments: string[] = [];
+    let currentId = fileId;
+    for (let depth = 0; depth < 32; depth++) {
+      if (currentId === this.cfg.rootFolderId) {
+        return segments.length > 0 ? segments.reverse().join("/") : null;
+      }
+      const params = new URLSearchParams({
+        fields: "id,name,parents,trashed",
+        supportsAllDrives: "true",
+      });
+      const res = await this.apiRequest(`${DRIVE_API}/files/${encodeURIComponent(currentId)}?${params}`);
+      const item = (await res.json()) as { id: string; name?: string; parents?: string[]; trashed?: boolean };
+      if (item.trashed || !item.name || !item.parents?.length) return null;
+      segments.push(item.name);
+      const nextParent = item.parents[0];
+      if (!nextParent) return null;
+      currentId = nextParent;
+    }
+    return null;
+  }
+
+  async listRevisions(fileId: string): Promise<DriveRevisionInfo[]> {
+    const params = new URLSearchParams({
+      fields: "revisions(id,modifiedTime)",
+      pageSize: "100",
+    });
+    const res = await this.apiRequest(`${DRIVE_API}/files/${encodeURIComponent(fileId)}/revisions?${params}`);
+    const data = (await res.json()) as { revisions?: DriveRevisionInfo[] };
+    return data.revisions ?? [];
+  }
+
+  async readRevision(
+    fileId: string,
+    revisionId: string,
+    path: string,
+    maxBytes = DEFAULT_MAX_WRITE_BYTES,
+  ): Promise<string> {
+    const params = new URLSearchParams({ alt: "media" });
+    const res = await this.apiRequest(
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(revisionId)}?${params}`,
+    );
+    if (!res.body) return "";
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel();
+          throw new OversizedFileError(path, totalBytes, maxBytes);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return decodeUtf8Strict(merged, path);
   }
 
   versionMatches(currentVersion: string, expectedVersion: string): boolean {

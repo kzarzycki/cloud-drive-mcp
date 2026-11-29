@@ -4,8 +4,12 @@
   "description": "Scoped, version-checked Streamable HTTP MCP server for Google Drive, OneDrive, and SharePoint.",
   "type": "module",
   "private": true,
-  "bin": { "cloud-drive-mcp": "src/server.ts" },
-  "engines": { "node": ">=24" },
+  "bin": {
+    "cloud-drive-mcp": "src/server.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "test": "vitest run",
     "coverage": "vitest run --coverage",
@@ -16,6 +20,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
