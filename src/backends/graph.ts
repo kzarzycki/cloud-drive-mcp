@@ -7,13 +7,23 @@ import {
   NotFoundError,
   normalizeRelativePath,
   OversizedFileError,
+  PathValidationError,
   type ReadResult,
   type SearchMatch,
   type StorageBackend,
   type TreeEntry,
+  validateMimeType,
 } from "../types.ts";
 
 const GRAPH_API = "https://graph.microsoft.com/v1.0";
+
+function normalizeGraphPath(input: string, allowEmpty = false): string {
+  const norm = normalizeRelativePath(input, allowEmpty);
+  if (norm.includes(":")) {
+    throw new PathValidationError(`Graph path must not contain ':': ${input}`);
+  }
+  return norm;
+}
 
 export interface SharePointGraphConfig {
   tenantId: string;
@@ -56,7 +66,7 @@ export class SharePointGraphBackend implements StorageBackend {
     if (!cfg.driveId) throw new CloudDriveError("CONFIG_ERROR", "GRAPH_DRIVE_ID is required");
     this.cfg = cfg;
     this.fetchFn = cfg.fetchFn ?? fetch;
-    this.rootPrefix = normalizeRelativePath(cfg.rootPath, true);
+    this.rootPrefix = normalizeGraphPath(cfg.rootPath, true);
   }
 
   private fullDrivePath(relPath: string): string {
@@ -131,7 +141,7 @@ export class SharePointGraphBackend implements StorageBackend {
   }
 
   async list(dirPath: string, depth: number): Promise<TreeEntry[]> {
-    const base = normalizeRelativePath(dirPath, true);
+    const base = normalizeGraphPath(dirPath, true);
     const entries: TreeEntry[] = [];
 
     const walk = async (rel: string, remainingDepth: number): Promise<void> => {
@@ -165,7 +175,7 @@ export class SharePointGraphBackend implements StorageBackend {
   }
 
   async search(query: string, dirPath = ""): Promise<SearchMatch[]> {
-    const base = normalizeRelativePath(dirPath, true);
+    const base = normalizeGraphPath(dirPath, true);
     const needle = query.toLowerCase();
     const entries = await this.list(base, 5);
     return entries
@@ -174,7 +184,7 @@ export class SharePointGraphBackend implements StorageBackend {
   }
 
   async read(rawPath: string, maxBytes = 2 * 1024 * 1024): Promise<ReadResult> {
-    const path = normalizeRelativePath(rawPath);
+    const path = normalizeGraphPath(rawPath);
     const metaRes = await this.graphFetch(this.itemUrl(path));
     if (metaRes.status === 404) throw new NotFoundError(path);
     if (!metaRes.ok) throw new CloudDriveError("UPSTREAM_ERROR", `Graph metadata read failed (${metaRes.status})`);
@@ -191,7 +201,8 @@ export class SharePointGraphBackend implements StorageBackend {
   }
 
   async create(rawPath: string, content: string, mimeType?: string): Promise<FileMeta> {
-    const path = normalizeRelativePath(rawPath);
+    const path = normalizeGraphPath(rawPath);
+    const resolvedMime = validateMimeType(mimeType ?? inferMimeType(path));
     const existingRes = await this.graphFetch(this.itemUrl(path));
     if (existingRes.ok) {
       const existing = (await existingRes.json()) as GraphDriveItem;
@@ -200,7 +211,7 @@ export class SharePointGraphBackend implements StorageBackend {
 
     const res = await this.graphFetch(`${this.itemUrl(path, "/content")}?@microsoft.graph.conflictBehavior=fail`, {
       method: "PUT",
-      headers: { "Content-Type": `${mimeType ?? inferMimeType(path)}; charset=UTF-8` },
+      headers: { "Content-Type": `${resolvedMime}; charset=UTF-8` },
       body: content,
     });
     if (res.status === 409) throw new AlreadyExistsError(path);
@@ -210,7 +221,7 @@ export class SharePointGraphBackend implements StorageBackend {
   }
 
   async update(rawPath: string, content: string, expectedVersion: string): Promise<FileMeta> {
-    const path = normalizeRelativePath(rawPath);
+    const path = normalizeGraphPath(rawPath);
     const res = await this.graphFetch(this.itemUrl(path, "/content"), {
       method: "PUT",
       headers: {
@@ -230,7 +241,7 @@ export class SharePointGraphBackend implements StorageBackend {
   }
 
   async trash(rawPath: string, expectedVersion: string): Promise<void> {
-    const path = normalizeRelativePath(rawPath);
+    const path = normalizeGraphPath(rawPath);
     const res = await this.graphFetch(this.itemUrl(path), {
       method: "DELETE",
       headers: { "If-Match": expectedVersion },

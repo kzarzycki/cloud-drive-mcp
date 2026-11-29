@@ -7,15 +7,29 @@ import { z } from "zod";
 import { MemoryBackend } from "./backends/memory.ts";
 import { createBackendFromEnv } from "./config.ts";
 import { KeyedMutex } from "./lock.ts";
-import { CloudDriveError, normalizeRelativePath, type StorageBackend } from "./types.ts";
+import {
+  CloudDriveError,
+  DEFAULT_MAX_READ_BYTES,
+  DEFAULT_MAX_WRITE_BYTES,
+  MIME_TYPE_REGEX,
+  normalizeRelativePath,
+  OversizedFileError,
+  type StorageBackend,
+} from "./types.ts";
 
 export interface BuildServerOptions {
   backend?: StorageBackend;
   mutex?: KeyedMutex;
   maxReadBytes?: number;
+  maxWriteBytes?: number;
 }
 
-const DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024;
+function assertWriteSize(path: string, content: string, maxWriteBytes: number): void {
+  const size = new TextEncoder().encode(content).byteLength;
+  if (size > maxWriteBytes) {
+    throw new OversizedFileError(path, size, maxWriteBytes);
+  }
+}
 
 function okJson(payload: unknown) {
   return {
@@ -46,6 +60,7 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
   const backend = options.backend ?? new MemoryBackend();
   const mutex = options.mutex ?? new KeyedMutex();
   const maxReadBytes = options.maxReadBytes ?? DEFAULT_MAX_READ_BYTES;
+  const maxWriteBytes = options.maxWriteBytes ?? DEFAULT_MAX_WRITE_BYTES;
 
   const server = new McpServer({ name: "cloud-drive-mcp", version: "0.1.0" });
 
@@ -131,12 +146,17 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
           .string()
           .nullable()
           .describe("Version token from read_file, or null to create only if absent."),
-        mime_type: z.string().optional().describe("Optional MIME type when creating a new file."),
+        mime_type: z
+          .string()
+          .regex(MIME_TYPE_REGEX, "Invalid RFC 6838 MIME type")
+          .optional()
+          .describe("Optional MIME type when creating a new file."),
       },
     },
     async ({ path, content, expected_version, mime_type }) => {
       try {
         const normPath = normalizeRelativePath(path);
+        assertWriteSize(normPath, content, maxWriteBytes);
         const meta = await mutex.runExclusive(normPath, async () => {
           if (expected_version === null) {
             return backend.create(normPath, content, mime_type);
@@ -170,6 +190,7 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
     async ({ path, old_text, new_text, expected_version }) => {
       try {
         const normPath = normalizeRelativePath(path);
+        assertWriteSize(normPath, new_text, maxWriteBytes);
         const meta = await mutex.runExclusive(normPath, async () => {
           const current = await backend.read(normPath, maxReadBytes);
           const firstIdx = current.content.indexOf(old_text);
@@ -186,6 +207,7 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
           }
           const updatedContent =
             current.content.slice(0, firstIdx) + new_text + current.content.slice(firstIdx + old_text.length);
+          assertWriteSize(normPath, updatedContent, maxWriteBytes);
           return backend.update(normPath, updatedContent, expected_version);
         });
         return okJson({
@@ -223,6 +245,7 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
         const rand = crypto.randomUUID().slice(0, 6);
         const filePath = `${normDir}/${stamp}-${prefix}-${rand}.${ext}`;
+        assertWriteSize(filePath, payload, maxWriteBytes);
         const meta = await backend.create(filePath, payload);
         return okJson({
           path: meta.path,

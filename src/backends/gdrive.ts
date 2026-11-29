@@ -2,6 +2,8 @@ import {
   AlreadyExistsError,
   CloudDriveError,
   ConflictError,
+  DEFAULT_MAX_READ_BYTES,
+  DEFAULT_MAX_WRITE_BYTES,
   type FileMeta,
   inferMimeType,
   NotFoundError,
@@ -12,6 +14,7 @@ import {
   type StorageBackend,
   sha256Hex,
   type TreeEntry,
+  validateMimeType,
 } from "../types.ts";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
@@ -92,7 +95,8 @@ export class GoogleDriveBackend implements StorageBackend {
     const res = await this.fetchFn(url, { ...init, headers });
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
-      throw new CloudDriveError("UPSTREAM_ERROR", `Google Drive API ${res.status}: ${detail.slice(0, 300)}`, {
+      console.error(`Google Drive API ${res.status}: ${detail.slice(0, 500)}`);
+      throw new CloudDriveError("UPSTREAM_ERROR", `Google Drive API request failed (${res.status})`, {
         status: res.status,
       });
     }
@@ -170,11 +174,45 @@ export class GoogleDriveBackend implements StorageBackend {
     return parentId;
   }
 
-  private async downloadContent(fileId: string): Promise<string> {
+  private async downloadContent(item: DriveFileResource, path: string, maxBytes: number): Promise<string> {
+    const declaredSize = item.size ? Number(item.size) : 0;
+    if (Number.isFinite(declaredSize) && declaredSize > maxBytes) {
+      throw new OversizedFileError(path, declaredSize, maxBytes);
+    }
     const res = await this.apiRequest(
-      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+      `${DRIVE_API}/files/${encodeURIComponent(item.id)}?alt=media&supportsAllDrives=true`,
     );
-    return res.text();
+    if (!res.body) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.byteLength > maxBytes) {
+        throw new OversizedFileError(path, buf.byteLength, maxBytes);
+      }
+      return new TextDecoder("utf-8").decode(buf);
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel();
+          throw new OversizedFileError(path, totalBytes, maxBytes);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder("utf-8").decode(merged);
   }
 
   private async toFileMeta(path: string, resource: DriveFileResource, content: string): Promise<FileMeta> {
@@ -242,26 +280,23 @@ export class GoogleDriveBackend implements StorageBackend {
     return matches;
   }
 
-  async read(rawPath: string, maxBytes = 2 * 1024 * 1024): Promise<ReadResult> {
+  async read(rawPath: string, maxBytes = DEFAULT_MAX_READ_BYTES): Promise<ReadResult> {
     const path = normalizeRelativePath(rawPath);
     const item = await this.resolvePath(path);
     if (!item || item.mimeType === FOLDER_MIME) throw new NotFoundError(path);
-    const size = item.size ? Number(item.size) : 0;
-    if (size > maxBytes) throw new OversizedFileError(path, size, maxBytes);
-    const content = await this.downloadContent(item.id);
-    const actualSize = new TextEncoder().encode(content).byteLength;
-    if (actualSize > maxBytes) throw new OversizedFileError(path, actualSize, maxBytes);
+    const content = await this.downloadContent(item, path, maxBytes);
     const meta = await this.toFileMeta(path, item, content);
     return { meta, content };
   }
 
   async create(rawPath: string, content: string, mimeType?: string): Promise<FileMeta> {
     const path = normalizeRelativePath(rawPath);
+    const resolvedMime = validateMimeType(mimeType ?? inferMimeType(path));
     const existing = await this.resolvePath(path);
     if (existing) {
       let currentVersion: string | undefined;
       if (existing.mimeType !== FOLDER_MIME) {
-        const curContent = await this.downloadContent(existing.id);
+        const curContent = await this.downloadContent(existing, path, DEFAULT_MAX_WRITE_BYTES);
         currentVersion = (await this.toFileMeta(path, existing, curContent)).version;
       }
       throw new AlreadyExistsError(path, currentVersion);
@@ -270,7 +305,6 @@ export class GoogleDriveBackend implements StorageBackend {
     const parts = path.split("/");
     const fileName = parts.pop() as string;
     const parentId = await this.ensureFolderPath(parts);
-    const resolvedMime = mimeType ?? inferMimeType(path);
 
     const boundary = `cloud-drive-mcp-${crypto.randomUUID()}`;
     const metadata = JSON.stringify({ name: fileName, parents: [parentId], mimeType: resolvedMime });
@@ -306,7 +340,7 @@ export class GoogleDriveBackend implements StorageBackend {
     const item = await this.resolvePath(path);
     if (!item || item.mimeType === FOLDER_MIME) throw new NotFoundError(path);
 
-    const currentContent = await this.downloadContent(item.id);
+    const currentContent = await this.downloadContent(item, path, DEFAULT_MAX_WRITE_BYTES);
     const currentMeta = await this.toFileMeta(path, item, currentContent);
     const expectedHash = expectedVersion.includes(":") ? expectedVersion.split(":")[1] : expectedVersion;
     const currentHash = currentMeta.version.split(":")[1];
@@ -320,9 +354,10 @@ export class GoogleDriveBackend implements StorageBackend {
       fields: "id,name,mimeType,size,modifiedTime,headRevisionId",
       supportsAllDrives: "true",
     });
+    const contentType = item.mimeType ? validateMimeType(item.mimeType) : inferMimeType(path);
     const res = await this.apiRequest(`${DRIVE_UPLOAD_API}/files/${encodeURIComponent(item.id)}?${params}`, {
       method: "PATCH",
-      headers: { "Content-Type": `${item.mimeType || inferMimeType(path)}; charset=UTF-8` },
+      headers: { "Content-Type": `${contentType}; charset=UTF-8` },
       body: content,
     });
     const updated = (await res.json()) as DriveFileResource;
@@ -334,7 +369,7 @@ export class GoogleDriveBackend implements StorageBackend {
     const item = await this.resolvePath(path);
     if (!item || item.mimeType === FOLDER_MIME) throw new NotFoundError(path);
 
-    const currentContent = await this.downloadContent(item.id);
+    const currentContent = await this.downloadContent(item, path, DEFAULT_MAX_WRITE_BYTES);
     const currentMeta = await this.toFileMeta(path, item, currentContent);
     const expectedHash = expectedVersion.includes(":") ? expectedVersion.split(":")[1] : expectedVersion;
     const currentHash = currentMeta.version.split(":")[1];
