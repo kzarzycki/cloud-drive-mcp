@@ -1,0 +1,12 @@
+node_modules/
+.git/
+.env
+.env.*
+.worktrees/
+tmp/
+coverage/
+tests/
+docs/
+.github/
+*.log
+.DS_Store
