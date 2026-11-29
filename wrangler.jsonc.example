@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "cloud-drive-mcp",
+  "main": "src/worker.ts",
+  "compatibility_date": "2025-06-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WORKSPACE_COORDINATOR",
+        "class_name": "WorkspaceCoordinator"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_classes": ["WorkspaceCoordinator"]
+    }
+  ],
+  "vars": {
+    "STORAGE_BACKEND": "gdrive",
+    "WORKSPACE_KEY": "default"
+  }
+}

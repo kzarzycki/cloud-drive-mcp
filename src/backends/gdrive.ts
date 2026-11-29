@@ -1,0 +1,352 @@
+import {
+  AlreadyExistsError,
+  CloudDriveError,
+  ConflictError,
+  type FileMeta,
+  inferMimeType,
+  NotFoundError,
+  normalizeRelativePath,
+  OversizedFileError,
+  type ReadResult,
+  type SearchMatch,
+  type StorageBackend,
+  sha256Hex,
+  type TreeEntry,
+} from "../types.ts";
+
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+
+export interface GoogleDriveConfig {
+  rootFolderId: string;
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  fetchFn?: typeof fetch;
+}
+
+interface DriveFileResource {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: string;
+  modifiedTime?: string;
+  headRevisionId?: string;
+}
+
+function escapeDriveQueryValue(val: string): string {
+  return val.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+/**
+ * Google Drive v3 StorageBackend jailed to a single rootFolderId.
+ *
+ * Google Drive v3 ignores HTTP If-Match headers and bumps its numeric `version`
+ * on background metadata touches. This backend uses `${headRevisionId}:${sha256}`
+ * as an opaque CAS token and verifies it inside the server's per-path lock right
+ * before uploading new bytes.
+ */
+export class GoogleDriveBackend implements StorageBackend {
+  private readonly cfg: GoogleDriveConfig;
+  private readonly fetchFn: typeof fetch;
+  private accessToken: string | null = null;
+  private tokenExpiresAt = 0;
+
+  constructor(cfg: GoogleDriveConfig) {
+    if (!cfg.rootFolderId) throw new CloudDriveError("CONFIG_ERROR", "DRIVE_ROOT_FOLDER_ID is required");
+    this.cfg = cfg;
+    this.fetchFn = cfg.fetchFn ?? fetch;
+  }
+
+  private async getAccessToken(): Promise<string> {
+    const now = Date.now();
+    if (this.accessToken && now < this.tokenExpiresAt - 5 * 60_000) {
+      return this.accessToken;
+    }
+    const body = new URLSearchParams({
+      client_id: this.cfg.clientId,
+      client_secret: this.cfg.clientSecret,
+      refresh_token: this.cfg.refreshToken,
+      grant_type: "refresh_token",
+    });
+    const res = await this.fetchFn(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+    });
+    if (!res.ok) {
+      throw new CloudDriveError("AUTH_ERROR", `Google OAuth token refresh failed (${res.status})`);
+    }
+    const data = (await res.json()) as { access_token: string; expires_in?: number };
+    this.accessToken = data.access_token;
+    this.tokenExpiresAt = now + (data.expires_in ?? 3600) * 1000;
+    return this.accessToken;
+  }
+
+  private async apiRequest(url: string, init: RequestInit = {}): Promise<Response> {
+    const token = await this.getAccessToken();
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${token}`);
+    const res = await this.fetchFn(url, { ...init, headers });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudDriveError("UPSTREAM_ERROR", `Google Drive API ${res.status}: ${detail.slice(0, 300)}`, {
+        status: res.status,
+      });
+    }
+    return res;
+  }
+
+  private async findChild(parentId: string, name: string): Promise<DriveFileResource | null> {
+    const q = `'${escapeDriveQueryValue(parentId)}' in parents and name = '${escapeDriveQueryValue(name)}' and trashed = false`;
+    const params = new URLSearchParams({
+      q,
+      fields: "files(id,name,mimeType,size,modifiedTime,headRevisionId)",
+      pageSize: "2",
+      supportsAllDrives: "true",
+      includeItemsFromAllDrives: "true",
+    });
+    const res = await this.apiRequest(`${DRIVE_API}/files?${params}`);
+    const data = (await res.json()) as { files?: DriveFileResource[] };
+    return data.files?.[0] ?? null;
+  }
+
+  private async listChildren(parentId: string): Promise<DriveFileResource[]> {
+    const q = `'${escapeDriveQueryValue(parentId)}' in parents and trashed = false`;
+    const out: DriveFileResource[] = [];
+    let pageToken: string | undefined;
+    do {
+      const params = new URLSearchParams({
+        q,
+        fields: "nextPageToken,files(id,name,mimeType,size,modifiedTime,headRevisionId)",
+        pageSize: "200",
+        supportsAllDrives: "true",
+        includeItemsFromAllDrives: "true",
+      });
+      if (pageToken) params.set("pageToken", pageToken);
+      const res = await this.apiRequest(`${DRIVE_API}/files?${params}`);
+      const data = (await res.json()) as { files?: DriveFileResource[]; nextPageToken?: string };
+      if (data.files) out.push(...data.files);
+      pageToken = data.nextPageToken;
+    } while (pageToken);
+    return out;
+  }
+
+  private async resolvePath(relPath: string): Promise<DriveFileResource | null> {
+    if (!relPath) {
+      return { id: this.cfg.rootFolderId, name: "", mimeType: FOLDER_MIME };
+    }
+    let parentId = this.cfg.rootFolderId;
+    let current: DriveFileResource | null = null;
+    for (const segment of relPath.split("/")) {
+      current = await this.findChild(parentId, segment);
+      if (!current) return null;
+      parentId = current.id;
+    }
+    return current;
+  }
+
+  private async ensureFolderPath(segments: string[]): Promise<string> {
+    let parentId = this.cfg.rootFolderId;
+    for (const segment of segments) {
+      const existing = await this.findChild(parentId, segment);
+      if (existing) {
+        if (existing.mimeType !== FOLDER_MIME) {
+          throw new CloudDriveError("NOT_A_FOLDER", `Path segment '${segment}' is a file, not a folder`);
+        }
+        parentId = existing.id;
+      } else {
+        const res = await this.apiRequest(`${DRIVE_API}/files?fields=id&supportsAllDrives=true`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: segment, mimeType: FOLDER_MIME, parents: [parentId] }),
+        });
+        const created = (await res.json()) as { id: string };
+        parentId = created.id;
+      }
+    }
+    return parentId;
+  }
+
+  private async downloadContent(fileId: string): Promise<string> {
+    const res = await this.apiRequest(
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+    );
+    return res.text();
+  }
+
+  private async toFileMeta(path: string, resource: DriveFileResource, content: string): Promise<FileMeta> {
+    const hash = await sha256Hex(content);
+    const rev = resource.headRevisionId ?? "rev0";
+    return {
+      id: resource.id,
+      path,
+      size: Number(resource.size ?? new TextEncoder().encode(content).byteLength),
+      modifiedAt: resource.modifiedTime ?? new Date().toISOString(),
+      mimeType: resource.mimeType,
+      version: `${rev}:${hash}`,
+    };
+  }
+
+  async list(dirPath: string, depth: number): Promise<TreeEntry[]> {
+    const base = normalizeRelativePath(dirPath, true);
+    const start = await this.resolvePath(base);
+    if (!start) throw new NotFoundError(base || "/");
+    if (start.mimeType !== FOLDER_MIME) {
+      throw new CloudDriveError("NOT_A_FOLDER", `Not a folder: ${base}`);
+    }
+
+    const entries: TreeEntry[] = [];
+    const walk = async (folderId: string, prefix: string, remainingDepth: number): Promise<void> => {
+      if (remainingDepth <= 0) return;
+      const children = await this.listChildren(folderId);
+      for (const child of children) {
+        const childPath = prefix ? `${prefix}/${child.name}` : child.name;
+        if (child.mimeType === FOLDER_MIME) {
+          entries.push({ path: childPath, type: "folder", modifiedAt: child.modifiedTime });
+          if (remainingDepth > 1) {
+            await walk(child.id, childPath, remainingDepth - 1);
+          }
+        } else {
+          entries.push({
+            path: childPath,
+            type: "file",
+            size: child.size ? Number(child.size) : undefined,
+            modifiedAt: child.modifiedTime,
+          });
+        }
+      }
+    };
+
+    await walk(start.id, base, depth);
+    return entries.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  async search(query: string, dirPath = ""): Promise<SearchMatch[]> {
+    const base = normalizeRelativePath(dirPath, true);
+    const needle = query.toLowerCase();
+    const entries = await this.list(base, 5);
+    const matches: SearchMatch[] = [];
+    for (const entry of entries) {
+      if (entry.type !== "file") continue;
+      if (entry.path.toLowerCase().includes(needle)) {
+        matches.push({
+          path: entry.path,
+          modifiedAt: entry.modifiedAt ?? "",
+          size: entry.size ?? 0,
+        });
+      }
+    }
+    return matches;
+  }
+
+  async read(rawPath: string, maxBytes = 2 * 1024 * 1024): Promise<ReadResult> {
+    const path = normalizeRelativePath(rawPath);
+    const item = await this.resolvePath(path);
+    if (!item || item.mimeType === FOLDER_MIME) throw new NotFoundError(path);
+    const size = item.size ? Number(item.size) : 0;
+    if (size > maxBytes) throw new OversizedFileError(path, size, maxBytes);
+    const content = await this.downloadContent(item.id);
+    const actualSize = new TextEncoder().encode(content).byteLength;
+    if (actualSize > maxBytes) throw new OversizedFileError(path, actualSize, maxBytes);
+    const meta = await this.toFileMeta(path, item, content);
+    return { meta, content };
+  }
+
+  async create(rawPath: string, content: string, mimeType?: string): Promise<FileMeta> {
+    const path = normalizeRelativePath(rawPath);
+    const existing = await this.resolvePath(path);
+    if (existing) {
+      let currentVersion: string | undefined;
+      if (existing.mimeType !== FOLDER_MIME) {
+        const curContent = await this.downloadContent(existing.id);
+        currentVersion = (await this.toFileMeta(path, existing, curContent)).version;
+      }
+      throw new AlreadyExistsError(path, currentVersion);
+    }
+
+    const parts = path.split("/");
+    const fileName = parts.pop() as string;
+    const parentId = await this.ensureFolderPath(parts);
+    const resolvedMime = mimeType ?? inferMimeType(path);
+
+    const boundary = `cloud-drive-mcp-${crypto.randomUUID()}`;
+    const metadata = JSON.stringify({ name: fileName, parents: [parentId], mimeType: resolvedMime });
+    const multipartBody = [
+      `--${boundary}`,
+      "Content-Type: application/json; charset=UTF-8",
+      "",
+      metadata,
+      `--${boundary}`,
+      `Content-Type: ${resolvedMime}; charset=UTF-8`,
+      "",
+      content,
+      `--${boundary}--`,
+      "",
+    ].join("\r\n");
+
+    const params = new URLSearchParams({
+      uploadType: "multipart",
+      fields: "id,name,mimeType,size,modifiedTime,headRevisionId",
+      supportsAllDrives: "true",
+    });
+    const res = await this.apiRequest(`${DRIVE_UPLOAD_API}/files?${params}`, {
+      method: "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body: multipartBody,
+    });
+    const created = (await res.json()) as DriveFileResource;
+    return this.toFileMeta(path, created, content);
+  }
+
+  async update(rawPath: string, content: string, expectedVersion: string): Promise<FileMeta> {
+    const path = normalizeRelativePath(rawPath);
+    const item = await this.resolvePath(path);
+    if (!item || item.mimeType === FOLDER_MIME) throw new NotFoundError(path);
+
+    const currentContent = await this.downloadContent(item.id);
+    const currentMeta = await this.toFileMeta(path, item, currentContent);
+    const expectedHash = expectedVersion.includes(":") ? expectedVersion.split(":")[1] : expectedVersion;
+    const currentHash = currentMeta.version.split(":")[1];
+
+    if (currentMeta.version !== expectedVersion && currentHash !== expectedHash) {
+      throw new ConflictError(path, expectedVersion, currentMeta.version, currentContent);
+    }
+
+    const params = new URLSearchParams({
+      uploadType: "media",
+      fields: "id,name,mimeType,size,modifiedTime,headRevisionId",
+      supportsAllDrives: "true",
+    });
+    const res = await this.apiRequest(`${DRIVE_UPLOAD_API}/files/${encodeURIComponent(item.id)}?${params}`, {
+      method: "PATCH",
+      headers: { "Content-Type": `${item.mimeType || inferMimeType(path)}; charset=UTF-8` },
+      body: content,
+    });
+    const updated = (await res.json()) as DriveFileResource;
+    return this.toFileMeta(path, updated, content);
+  }
+
+  async trash(rawPath: string, expectedVersion: string): Promise<void> {
+    const path = normalizeRelativePath(rawPath);
+    const item = await this.resolvePath(path);
+    if (!item || item.mimeType === FOLDER_MIME) throw new NotFoundError(path);
+
+    const currentContent = await this.downloadContent(item.id);
+    const currentMeta = await this.toFileMeta(path, item, currentContent);
+    const expectedHash = expectedVersion.includes(":") ? expectedVersion.split(":")[1] : expectedVersion;
+    const currentHash = currentMeta.version.split(":")[1];
+
+    if (currentMeta.version !== expectedVersion && currentHash !== expectedHash) {
+      throw new ConflictError(path, expectedVersion, currentMeta.version, currentContent);
+    }
+
+    await this.apiRequest(`${DRIVE_API}/files/${encodeURIComponent(item.id)}?supportsAllDrives=true`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trashed: true }),
+    });
+  }
+}
