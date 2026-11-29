@@ -33,6 +33,7 @@ export interface StorageBackend {
   create(path: string, content: string, mimeType?: string): Promise<FileMeta>;
   update(path: string, content: string, expectedVersion: string): Promise<FileMeta>;
   trash(path: string, expectedVersion: string): Promise<void>;
+  versionMatches?(currentVersion: string, expectedVersion: string): boolean;
 }
 
 export class CloudDriveError extends Error {

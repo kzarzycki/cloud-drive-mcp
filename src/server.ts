@@ -9,6 +9,7 @@ import { createBackendFromEnv } from "./config.ts";
 import { KeyedMutex } from "./lock.ts";
 import {
   CloudDriveError,
+  ConflictError,
   DEFAULT_MAX_READ_BYTES,
   DEFAULT_MAX_WRITE_BYTES,
   MIME_TYPE_REGEX,
@@ -57,7 +58,7 @@ function errJson(err: unknown) {
 }
 
 export function buildServer(options: BuildServerOptions = {}): McpServer {
-  const backend = options.backend ?? new MemoryBackend();
+  const backend: StorageBackend = options.backend ?? new MemoryBackend();
   const mutex = options.mutex ?? new KeyedMutex();
   const maxReadBytes = options.maxReadBytes ?? DEFAULT_MAX_READ_BYTES;
   const maxWriteBytes = options.maxWriteBytes ?? DEFAULT_MAX_WRITE_BYTES;
@@ -193,6 +194,12 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
         assertWriteSize(normPath, new_text, maxWriteBytes);
         const meta = await mutex.runExclusive(normPath, async () => {
           const current = await backend.read(normPath, maxReadBytes);
+          const versionOk = backend.versionMatches
+            ? backend.versionMatches(current.meta.version, expected_version)
+            : current.meta.version === expected_version;
+          if (!versionOk) {
+            throw new ConflictError(normPath, expected_version, current.meta.version, current.content);
+          }
           const firstIdx = current.content.indexOf(old_text);
           if (firstIdx === -1) {
             throw new CloudDriveError("PATCH_NOT_FOUND", `old_text not found in ${normPath}`, {
