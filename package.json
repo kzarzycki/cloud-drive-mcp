@@ -1,0 +1,26 @@
+{
+  "name": "cloud-drive-mcp",
+  "version": "0.1.0",
+  "description": "Scoped, version-checked Streamable HTTP MCP server for Google Drive, OneDrive, and SharePoint.",
+  "type": "module",
+  "private": true,
+  "bin": { "cloud-drive-mcp": "src/server.ts" },
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "vitest run",
+    "coverage": "vitest run --coverage",
+    "check": "biome check --write .",
+    "typecheck": "tsc --noEmit",
+    "smoke": "node scripts/smoke-server.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.5.4",
+    "@types/node": "^24.13.3",
+    "@vitest/coverage-v8": "^4.1.10",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.10"
+  }
+}

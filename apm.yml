@@ -1,0 +1,20 @@
+name: cloud-drive-mcp
+version: 0.1.0
+description: "Scoped, version-checked Streamable HTTP MCP server for Google Drive, OneDrive, and SharePoint."
+author: "Krzysztof Zarzycki"
+# Add each coding agent's APM mapping here. Claude Code and Codex are the
+# currently implemented and acceptance-tested integrations.
+targets:
+- claude
+- codex
+dependencies:
+
+  apm:
+
+    - git: kzarzycki/agent-skills/engineering
+      ref: engineering-v0.27.0
+
+
+  mcp: []
+includes: auto
+scripts: {}
