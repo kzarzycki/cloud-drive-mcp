@@ -17,6 +17,7 @@ import {
   type TreeEntry,
   validateMimeType,
 } from "../types.ts";
+import type { DriveChangesPage, DriveWriteRecord, WatchableDriveBackend } from "../watcher.ts";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
@@ -66,18 +67,65 @@ function escapeDriveQueryValue(val: string): string {
  * as an opaque CAS token and verifies it inside the server's per-path lock right
  * before uploading new bytes.
  */
-export class GoogleDriveBackend implements StorageBackend {
+export class GoogleDriveBackend implements StorageBackend, WatchableDriveBackend {
   private readonly cfg: GoogleDriveConfig;
   private readonly fetchFn: typeof fetch;
   private readonly folderMutex = new KeyedMutex();
   private accessToken: string | null = null;
   private tokenExpiresAt = 0;
   private tokenPromise: Promise<string> | null = null;
+  private writeListener: ((record: DriveWriteRecord) => void) | null = null;
 
   constructor(cfg: GoogleDriveConfig) {
     if (!cfg.rootFolderId) throw new CloudDriveError("CONFIG_ERROR", "DRIVE_ROOT_FOLDER_ID is required");
     this.cfg = cfg;
     this.fetchFn = cfg.fetchFn ?? fetch;
+  }
+
+  setWriteListener(listener: ((record: DriveWriteRecord) => void) | null): void {
+    this.writeListener = listener;
+  }
+
+  async getChangesStartPageToken(): Promise<string> {
+    const params = new URLSearchParams({ supportsAllDrives: "true" });
+    const res = await this.apiRequest(`${DRIVE_API}/changes/startPageToken?${params}`);
+    const data = (await res.json()) as { startPageToken?: string };
+    if (!data.startPageToken) {
+      throw new CloudDriveError("UPSTREAM_ERROR", "Google Drive did not return startPageToken");
+    }
+    return data.startPageToken;
+  }
+
+  async listChanges(pageToken: string): Promise<DriveChangesPage> {
+    const params = new URLSearchParams({
+      pageToken,
+      includeRemoved: "true",
+      supportsAllDrives: "true",
+      includeItemsFromAllDrives: "true",
+      fields: "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,mimeType,headRevisionId,trashed))",
+    });
+    const res = await this.apiRequest(`${DRIVE_API}/changes?${params}`);
+    const data = (await res.json()) as Partial<DriveChangesPage>;
+    return {
+      changes: data.changes ?? [],
+      nextPageToken: data.nextPageToken,
+      newStartPageToken: data.newStartPageToken,
+    };
+  }
+
+  async readByFileId(
+    fileId: string,
+    path: string,
+    maxBytes = DEFAULT_MAX_WRITE_BYTES,
+  ): Promise<{ content: string; headRevisionId: string }> {
+    const params = new URLSearchParams({
+      fields: "id,name,mimeType,size,modifiedTime,headRevisionId",
+      supportsAllDrives: "true",
+    });
+    const res = await this.apiRequest(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?${params}`);
+    const resource = (await res.json()) as DriveFileResource;
+    const content = await this.downloadContent(resource, path, maxBytes);
+    return { content, headRevisionId: resource.headRevisionId ?? "rev0" };
   }
 
   versionMatches(currentVersion: string, expectedVersion: string): boolean {
@@ -408,6 +456,13 @@ export class GoogleDriveBackend implements StorageBackend {
       body: content,
     });
     const updated = (await res.json()) as DriveFileResource;
+    this.writeListener?.({
+      fileId: updated.id,
+      path,
+      baseContent: currentContent,
+      mcpContent: content,
+      mcpRevId: updated.headRevisionId ?? "rev0",
+    });
     return this.toFileMeta(path, updated, content);
   }
 
