@@ -12,10 +12,12 @@ import {
   type SearchMatch,
   type StorageBackend,
   type TreeEntry,
+  validateExpectedVersion,
   validateMimeType,
 } from "../types.ts";
 
 const GRAPH_API = "https://graph.microsoft.com/v1.0";
+const GRAPH_SIMPLE_UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
 
 function normalizeGraphPath(input: string, allowEmpty = false): string {
   const norm = normalizeRelativePath(input, allowEmpty);
@@ -68,6 +70,10 @@ export class SharePointGraphBackend implements StorageBackend {
     this.cfg = cfg;
     this.fetchFn = cfg.fetchFn ?? fetch;
     this.rootPrefix = normalizeGraphPath(cfg.rootPath, true);
+  }
+
+  normalizeLockKey(path: string): string {
+    return path.toLowerCase();
   }
 
   private fullDrivePath(relPath: string): string {
@@ -142,13 +148,16 @@ export class SharePointGraphBackend implements StorageBackend {
   }
 
   private toMeta(path: string, item: GraphDriveItem): FileMeta {
+    if (!item.eTag) {
+      throw new CloudDriveError("UPSTREAM_ERROR", `Graph item missing eTag for ${path}`, { path });
+    }
     return {
       id: item.id,
       path,
       size: item.size ?? 0,
       modifiedAt: item.lastModifiedDateTime ?? new Date().toISOString(),
       mimeType: item.file?.mimeType ?? inferMimeType(path),
-      version: item.eTag ?? item.id,
+      version: item.eTag,
     };
   }
 
@@ -158,27 +167,31 @@ export class SharePointGraphBackend implements StorageBackend {
 
     const walk = async (rel: string, remainingDepth: number): Promise<void> => {
       if (remainingDepth <= 0) return;
-      const res = await this.graphFetch(this.itemUrl(rel, "/children?$top=200"));
-      if (res.status === 404) throw new NotFoundError(rel || "/");
-      if (!res.ok) {
-        throw new CloudDriveError("UPSTREAM_ERROR", `Graph list failed (${res.status})`);
-      }
-      const data = (await res.json()) as { value?: GraphDriveItem[] };
-      for (const item of data.value ?? []) {
-        const childPath = rel ? `${rel}/${item.name}` : item.name;
-        if (item.folder) {
-          entries.push({ path: childPath, type: "folder", modifiedAt: item.lastModifiedDateTime });
-          if (remainingDepth > 1) {
-            await walk(childPath, remainingDepth - 1);
-          }
-        } else {
-          entries.push({
-            path: childPath,
-            type: "file",
-            size: item.size,
-            modifiedAt: item.lastModifiedDateTime,
-          });
+      let nextUrl: string | undefined = this.itemUrl(rel, "/children?$top=200");
+      while (nextUrl) {
+        const res = await this.graphFetch(nextUrl);
+        if (res.status === 404) throw new NotFoundError(rel || "/");
+        if (!res.ok) {
+          throw new CloudDriveError("UPSTREAM_ERROR", `Graph list failed (${res.status})`);
         }
+        const data = (await res.json()) as { value?: GraphDriveItem[]; "@odata.nextLink"?: string };
+        for (const item of data.value ?? []) {
+          const childPath = rel ? `${rel}/${item.name}` : item.name;
+          if (item.folder) {
+            entries.push({ path: childPath, type: "folder", modifiedAt: item.lastModifiedDateTime });
+            if (remainingDepth > 1) {
+              await walk(childPath, remainingDepth - 1);
+            }
+          } else {
+            entries.push({
+              path: childPath,
+              type: "file",
+              size: item.size,
+              modifiedAt: item.lastModifiedDateTime,
+            });
+          }
+        }
+        nextUrl = data["@odata.nextLink"];
       }
     };
 
@@ -203,30 +216,48 @@ export class SharePointGraphBackend implements StorageBackend {
     const item = (await metaRes.json()) as GraphDriveItem;
     if (item.folder) throw new NotFoundError(path);
     if ((item.size ?? 0) > maxBytes) throw new OversizedFileError(path, item.size ?? 0, maxBytes);
+    const meta = this.toMeta(path, item);
 
     const contentRes = await this.graphFetch(this.itemUrl(path, "/content"));
     if (!contentRes.ok) throw new CloudDriveError("UPSTREAM_ERROR", `Graph content read failed (${contentRes.status})`);
+    const contentEtag = contentRes.headers.get("etag");
+    if (contentEtag && contentEtag !== meta.version) {
+      throw new ConflictError(path, meta.version, contentEtag);
+    }
     const content = await contentRes.text();
     const actualSize = new TextEncoder().encode(content).byteLength;
     if (actualSize > maxBytes) throw new OversizedFileError(path, actualSize, maxBytes);
-    return { meta: this.toMeta(path, item), content };
+    return { meta, content };
   }
 
   async create(rawPath: string, content: string, mimeType?: string): Promise<FileMeta> {
     const path = normalizeGraphPath(rawPath);
     const resolvedMime = validateMimeType(mimeType ?? inferMimeType(path));
+    const byteLength = new TextEncoder().encode(content).byteLength;
+    if (byteLength > GRAPH_SIMPLE_UPLOAD_MAX_BYTES) {
+      throw new OversizedFileError(path, byteLength, GRAPH_SIMPLE_UPLOAD_MAX_BYTES);
+    }
+
     const existingRes = await this.graphFetch(this.itemUrl(path));
     if (existingRes.ok) {
       const existing = (await existingRes.json()) as GraphDriveItem;
       throw new AlreadyExistsError(path, existing.eTag);
     }
+    if (existingRes.status !== 404) {
+      throw new CloudDriveError("UPSTREAM_ERROR", `Graph create pre-check failed (${existingRes.status})`, {
+        status: existingRes.status,
+      });
+    }
 
     const res = await this.graphFetch(`${this.itemUrl(path, "/content")}?@microsoft.graph.conflictBehavior=fail`, {
       method: "PUT",
-      headers: { "Content-Type": `${resolvedMime}; charset=UTF-8` },
+      headers: {
+        "Content-Type": `${resolvedMime}; charset=UTF-8`,
+        "If-None-Match": "*",
+      },
       body: content,
     });
-    if (res.status === 409) throw new AlreadyExistsError(path);
+    if (res.status === 409 || res.status === 412) throw new AlreadyExistsError(path);
     if (!res.ok) throw new CloudDriveError("UPSTREAM_ERROR", `Graph create failed (${res.status})`);
     const created = (await res.json()) as GraphDriveItem;
     return this.toMeta(path, created);
@@ -234,6 +265,11 @@ export class SharePointGraphBackend implements StorageBackend {
 
   async update(rawPath: string, content: string, expectedVersion: string): Promise<FileMeta> {
     const path = normalizeGraphPath(rawPath);
+    validateExpectedVersion(expectedVersion);
+    const byteLength = new TextEncoder().encode(content).byteLength;
+    if (byteLength > GRAPH_SIMPLE_UPLOAD_MAX_BYTES) {
+      throw new OversizedFileError(path, byteLength, GRAPH_SIMPLE_UPLOAD_MAX_BYTES);
+    }
     const res = await this.graphFetch(this.itemUrl(path, "/content"), {
       method: "PUT",
       headers: {
@@ -254,6 +290,7 @@ export class SharePointGraphBackend implements StorageBackend {
 
   async trash(rawPath: string, expectedVersion: string): Promise<void> {
     const path = normalizeGraphPath(rawPath);
+    validateExpectedVersion(expectedVersion);
     const res = await this.graphFetch(this.itemUrl(path), {
       method: "DELETE",
       headers: { "If-Match": expectedVersion },

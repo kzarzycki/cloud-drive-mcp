@@ -12,11 +12,20 @@ import {
   ConflictError,
   DEFAULT_MAX_READ_BYTES,
   DEFAULT_MAX_WRITE_BYTES,
+  isValidExpectedVersion,
   MIME_TYPE_REGEX,
   normalizeRelativePath,
   OversizedFileError,
   type StorageBackend,
 } from "./types.ts";
+
+const expectedVersionSchema = z
+  .string()
+  .min(1)
+  .refine(
+    isValidExpectedVersion,
+    "Invalid expected_version token: must not be '*' or contain whitespace/control characters",
+  );
 
 export interface BuildServerOptions {
   backend?: StorageBackend;
@@ -143,8 +152,7 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
       inputSchema: {
         path: z.string().min(1).describe("Relative file path inside the workspace root."),
         content: z.string().describe("Full UTF-8 file content."),
-        expected_version: z
-          .string()
+        expected_version: expectedVersionSchema
           .nullable()
           .describe("Version token from read_file, or null to create only if absent."),
         mime_type: z
@@ -158,7 +166,8 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
       try {
         const normPath = normalizeRelativePath(path);
         assertWriteSize(normPath, content, maxWriteBytes);
-        const meta = await mutex.runExclusive(normPath, async () => {
+        const lockKey = backend.normalizeLockKey ? backend.normalizeLockKey(normPath) : normPath;
+        const meta = await mutex.runExclusive(lockKey, async () => {
           if (expected_version === null) {
             return backend.create(normPath, content, mime_type);
           }
@@ -185,14 +194,15 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
         path: z.string().min(1).describe("Relative file path inside the workspace root."),
         old_text: z.string().min(1).describe("Exact text to replace (must occur exactly once)."),
         new_text: z.string().describe("Replacement text."),
-        expected_version: z.string().min(1).describe("Version token from read_file."),
+        expected_version: expectedVersionSchema.describe("Version token from read_file."),
       },
     },
     async ({ path, old_text, new_text, expected_version }) => {
       try {
         const normPath = normalizeRelativePath(path);
         assertWriteSize(normPath, new_text, maxWriteBytes);
-        const meta = await mutex.runExclusive(normPath, async () => {
+        const lockKey = backend.normalizeLockKey ? backend.normalizeLockKey(normPath) : normPath;
+        const meta = await mutex.runExclusive(lockKey, async () => {
           const current = await backend.read(normPath, maxReadBytes);
           const versionOk = backend.versionMatches
             ? backend.versionMatches(current.meta.version, expected_version)
@@ -271,13 +281,14 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
       description: "Move a file to Trash after verifying expected_version (never permanently deletes).",
       inputSchema: {
         path: z.string().min(1).describe("Relative file path inside the workspace root."),
-        expected_version: z.string().min(1).describe("Version token from read_file."),
+        expected_version: expectedVersionSchema.describe("Version token from read_file."),
       },
     },
     async ({ path, expected_version }) => {
       try {
         const normPath = normalizeRelativePath(path);
-        await mutex.runExclusive(normPath, async () => {
+        const lockKey = backend.normalizeLockKey ? backend.normalizeLockKey(normPath) : normPath;
+        await mutex.runExclusive(lockKey, async () => {
           await backend.trash(normPath, expected_version);
         });
         return okJson({ path: normPath, trashed: true });

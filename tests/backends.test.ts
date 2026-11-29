@@ -397,4 +397,100 @@ describe("SharePointGraphBackend (mocked fetch)", () => {
     await Promise.all([backend.read("a.md"), backend.read("b.md")]);
     expect(tokenCalls).toBe(1);
   });
+
+  test("blocks If-Match '*' bypass, paginates list(), hardens create(), rejects >4 MiB, missing eTag, and read TOCTOU", async () => {
+    let seenIfNoneMatch = "";
+    let precheckStatus = 404;
+    let putStatus = 201;
+    let contentEtagHeader: string | null = '"etag-1"';
+    let itemEtag: string | undefined = '"etag-1"';
+
+    const backend = new SharePointGraphBackend({
+      tenantId: "tenant-1",
+      clientId: "cid",
+      clientSecret: "csec", // pragma: allowlist secret
+      driveId: "drive-1",
+      rootPath: "workspace",
+      fetchFn: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("login.microsoftonline.com")) {
+          return Response.json({ access_token: "graph-tok", expires_in: 3600 });
+        }
+        if (url.includes("/children?$top=200")) {
+          return Response.json({
+            value: [{ id: "1", name: "a.md", size: 1, lastModifiedDateTime: "2026-11-29T00:00:00Z" }],
+            "@odata.nextLink": "https://graph.microsoft.com/v1.0/drives/drive-1/page2",
+          });
+        }
+        if (url.endsWith("/page2")) {
+          return Response.json({
+            value: [{ id: "2", name: "b.md", size: 2, lastModifiedDateTime: "2026-11-29T00:00:00Z" }],
+          });
+        }
+        if (init?.method === "PUT" && url.includes("conflictBehavior=fail")) {
+          seenIfNoneMatch = new Headers(init.headers).get("If-None-Match") ?? "";
+          if (putStatus === 412) return new Response("Precondition Failed", { status: 412 });
+          return Response.json({
+            id: "new-1",
+            name: "new.md",
+            size: 2,
+            eTag: '"etag-created"',
+            file: { mimeType: "text/markdown" },
+          });
+        }
+        if (url.includes("new.md") && (!init?.method || init.method === "GET")) {
+          return new Response("err", { status: precheckStatus });
+        }
+        if (url.endsWith("/content")) {
+          return new Response("body", {
+            status: 200,
+            headers: contentEtagHeader ? { ETag: contentEtagHeader } : {},
+          });
+        }
+        return Response.json({
+          id: "i1",
+          name: "doc.md",
+          size: 4,
+          ...(itemEtag ? { eTag: itemEtag } : {}),
+          file: { mimeType: "text/markdown" },
+        });
+      },
+    });
+
+    // Case-insensitive lock key
+    expect(backend.normalizeLockKey("Docs/README.md")).toBe("docs/readme.md");
+
+    // Blocks If-Match '*' and CRLF in update() and trash()
+    await expect(backend.update("doc.md", "hi", "*")).rejects.toMatchObject({ code: "INVALID_VERSION" });
+    await expect(backend.trash("doc.md", "*")).rejects.toMatchObject({ code: "INVALID_VERSION" });
+    await expect(backend.update("doc.md", "hi", "e\r\nX: 1")).rejects.toMatchObject({ code: "INVALID_VERSION" });
+
+    // Rejects >4 MiB writes in create() and update()
+    const oversized = "a".repeat(4 * 1024 * 1024 + 1);
+    await expect(backend.create("big.txt", oversized)).rejects.toBeInstanceOf(OversizedFileError);
+    await expect(backend.update("big.txt", oversized, '"etag-1"')).rejects.toBeInstanceOf(OversizedFileError);
+
+    // Follows @odata.nextLink in list()
+    const entries = await backend.list("", 1);
+    expect(entries.map((e) => e.path)).toEqual(["a.md", "b.md"]);
+
+    // Fails on non-404 pre-check GET in create()
+    precheckStatus = 500;
+    await expect(backend.create("new.md", "hi")).rejects.toMatchObject({ code: "UPSTREAM_ERROR" });
+
+    // Sends If-None-Match: * on create() and maps 412 to ALREADY_EXISTS
+    precheckStatus = 404;
+    putStatus = 412;
+    await expect(backend.create("new.md", "hi")).rejects.toMatchObject({ code: "ALREADY_EXISTS" });
+    expect(seenIfNoneMatch).toBe("*");
+
+    // Detects metadata/content ETag mismatch (TOCTOU) in read()
+    contentEtagHeader = '"etag-changed"';
+    await expect(backend.read("doc.md")).rejects.toBeInstanceOf(ConflictError);
+
+    // Fails explicitly when item.eTag is missing
+    itemEtag = undefined;
+    contentEtagHeader = null;
+    await expect(backend.read("doc.md")).rejects.toMatchObject({ code: "UPSTREAM_ERROR" });
+  });
 });

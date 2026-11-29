@@ -34,6 +34,7 @@ export interface StorageBackend {
   update(path: string, content: string, expectedVersion: string): Promise<FileMeta>;
   trash(path: string, expectedVersion: string): Promise<void>;
   versionMatches?(currentVersion: string, expectedVersion: string): boolean;
+  normalizeLockKey?(path: string): string;
 }
 
 export class CloudDriveError extends Error {
@@ -105,6 +106,25 @@ export function validateMimeType(mimeType: string): string {
     throw new CloudDriveError("INVALID_MIME_TYPE", `Invalid MIME type: ${mimeType}`);
   }
   return mimeType;
+}
+
+/**
+ * Validates an optimistic concurrency version token.
+ * Rejects wildcard "*", empty strings, whitespace, and ASCII control characters (CRLF).
+ */
+export function isValidExpectedVersion(version: string): boolean {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejecting ASCII control chars
+  return version.length > 0 && version !== "*" && !/[\s\x00-\x1f\x7f]/.test(version);
+}
+
+export function validateExpectedVersion(version: string): string {
+  if (!isValidExpectedVersion(version)) {
+    throw new CloudDriveError(
+      "INVALID_VERSION",
+      "Invalid expected_version token: must be non-empty, not '*', and contain no whitespace or control characters",
+    );
+  }
+  return version;
 }
 
 /**
