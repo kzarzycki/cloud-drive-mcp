@@ -290,4 +290,29 @@ describe("MCP tools & optimistic concurrency", () => {
     expect(stalePatch.data.error).toBe("CONFLICT");
     expect(stalePatch.data.current_version).toBe(updated.data.version);
   });
+
+  test("rejects wildcard '*', empty, whitespace, and CRLF expected_version in tool schemas", async () => {
+    const backend = new MemoryBackend({ initialFiles: { "doc.md": "hello" } });
+    const { client } = await connectPair(backend);
+
+    for (const badVersion of ["*", "", " ", "etag\r\nX-Injected: 1", "etag space"]) {
+      const w = await client.callTool({
+        name: "write_file",
+        arguments: { path: "doc.md", content: "x", expected_version: badVersion },
+      });
+      expect(w.isError).toBe(true);
+
+      const p = await client.callTool({
+        name: "patch_file",
+        arguments: { path: "doc.md", old_text: "hello", new_text: "hi", expected_version: badVersion },
+      });
+      expect(p.isError).toBe(true);
+
+      const d = await client.callTool({
+        name: "delete_file",
+        arguments: { path: "doc.md", expected_version: badVersion },
+      });
+      expect(d.isError).toBe(true);
+    }
+  });
 });
