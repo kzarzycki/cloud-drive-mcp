@@ -17,17 +17,28 @@ import {
   parseAllowedOrigins,
   type StorageBackend,
 } from "./types.ts";
-import { isWatchableDriveBackend, OverwriteWatcher, type OverwriteWatchMode, parseWatchMode } from "./watcher.ts";
+import {
+  isWatchableDriveBackend,
+  OverwriteWatcher,
+  type OverwriteWatchMode,
+  type OverwriteWatchScope,
+  parseWatchMode,
+  parseWatchScope,
+} from "./watcher.ts";
+import { loadYamlConfig, mergeYamlWithEnv } from "./yaml-config.ts";
 
 export interface HttpServerOptions {
   backend?: StorageBackend;
+  configPath?: string;
   authToken?: string;
   allowUnauthenticated?: boolean;
   allowedOrigins?: string[];
   maxBodyBytes?: number;
   overwriteWatchMode?: OverwriteWatchMode;
+  overwriteWatchScope?: OverwriteWatchScope;
   overwriteWatchIntervalMs?: number;
   overwriteWatchTtlMs?: number;
+  overwriteWatchNonMcpWindowMs?: number;
   host?: string;
   port?: number;
 }
@@ -73,12 +84,15 @@ async function readJsonBody(req: IncomingMessage, maxBodyBytes: number): Promise
 }
 
 export function createHttpServer(options: HttpServerOptions = {}): Server {
-  const backend = options.backend ?? createBackendFromEnv(process.env as EnvRecord);
+  const yamlCfg = loadYamlConfig(options.configPath ?? process.env.CONFIG_PATH);
+  const env = mergeYamlWithEnv(yamlCfg, process.env as EnvRecord);
+
+  const backend = options.backend ?? createBackendFromEnv(env);
   const mutex = new KeyedMutex();
-  const authToken = (options.authToken ?? process.env.MCP_AUTH_TOKEN ?? "").trim();
-  const allowUnauthenticated = options.allowUnauthenticated ?? process.env.ALLOW_UNAUTHENTICATED === "true";
-  const allowedOrigins = options.allowedOrigins ?? parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
-  const envMaxBody = process.env.MAX_HTTP_BODY_BYTES ? Number(process.env.MAX_HTTP_BODY_BYTES) : undefined;
+  const authToken = (options.authToken ?? env.MCP_AUTH_TOKEN ?? "").trim();
+  const allowUnauthenticated = options.allowUnauthenticated ?? env.ALLOW_UNAUTHENTICATED === "true";
+  const allowedOrigins = options.allowedOrigins ?? parseAllowedOrigins(env.ALLOWED_ORIGINS);
+  const envMaxBody = env.MAX_HTTP_BODY_BYTES ? Number(env.MAX_HTTP_BODY_BYTES) : undefined;
   const maxBodyBytes =
     options.maxBodyBytes ??
     (envMaxBody && Number.isFinite(envMaxBody) && envMaxBody > 0 ? envMaxBody : DEFAULT_MAX_HTTP_BODY_BYTES);
@@ -93,21 +107,27 @@ export function createHttpServer(options: HttpServerOptions = {}): Server {
     console.warn("WARNING: cloud-drive-mcp HTTP server running WITHOUT authentication (ALLOW_UNAUTHENTICATED=true)");
   }
 
-  const watchMode = options.overwriteWatchMode ?? parseWatchMode(process.env.OVERWRITE_WATCH_MODE);
-  const envWatchInterval = process.env.OVERWRITE_WATCH_INTERVAL_MS
-    ? Number(process.env.OVERWRITE_WATCH_INTERVAL_MS)
+  const watchMode = options.overwriteWatchMode ?? parseWatchMode(env.OVERWRITE_WATCH_MODE);
+  const watchScope = options.overwriteWatchScope ?? parseWatchScope(env.OVERWRITE_WATCH_SCOPE);
+  const envWatchInterval = env.OVERWRITE_WATCH_INTERVAL_MS ? Number(env.OVERWRITE_WATCH_INTERVAL_MS) : undefined;
+  const envWatchTtl = env.OVERWRITE_WATCH_TTL_MS ? Number(env.OVERWRITE_WATCH_TTL_MS) : undefined;
+  const envNonMcpWindow = env.OVERWRITE_WATCH_NON_MCP_WINDOW_MS
+    ? Number(env.OVERWRITE_WATCH_NON_MCP_WINDOW_MS)
     : undefined;
-  const envWatchTtl = process.env.OVERWRITE_WATCH_TTL_MS ? Number(process.env.OVERWRITE_WATCH_TTL_MS) : undefined;
   let watcher: OverwriteWatcher | null = null;
   if (watchMode !== "off") {
     if (isWatchableDriveBackend(backend)) {
       watcher = new OverwriteWatcher({
         backend,
         mode: watchMode,
+        scope: watchScope,
         intervalMs:
           options.overwriteWatchIntervalMs ??
           (envWatchInterval && Number.isFinite(envWatchInterval) ? envWatchInterval : undefined),
         ttlMs: options.overwriteWatchTtlMs ?? (envWatchTtl && Number.isFinite(envWatchTtl) ? envWatchTtl : undefined),
+        nonMcpWindowMs:
+          options.overwriteWatchNonMcpWindowMs ??
+          (envNonMcpWindow && Number.isFinite(envNonMcpWindow) ? envNonMcpWindow : undefined),
       });
       watcher.start();
     } else {
@@ -178,8 +198,10 @@ export function createHttpServer(options: HttpServerOptions = {}): Server {
 }
 
 export function startHttpServer(options: HttpServerOptions = {}): Promise<{ server: Server; url: string }> {
-  const host = options.host ?? process.env.HOST ?? "127.0.0.1";
-  const port = options.port ?? Number(process.env.PORT ?? "8787");
+  const yamlCfg = loadYamlConfig(options.configPath ?? process.env.CONFIG_PATH);
+  const env = mergeYamlWithEnv(yamlCfg, process.env as EnvRecord);
+  const host = options.host ?? env.HOST ?? "127.0.0.1";
+  const port = options.port ?? Number(env.PORT ?? "8787");
   const server = createHttpServer(options);
   return new Promise((resolve) => {
     server.listen(port, host, () => {

@@ -1,0 +1,32 @@
+# Non-secret configuration for cloud-drive-mcp (YAML).
+# Auto-loaded from ./config.yaml or CONFIG_PATH=/path/to/config.yaml.
+# Keep secrets (DRIVE_CLIENT_ID, DRIVE_CLIENT_SECRET, DRIVE_REFRESH_TOKEN, MCP_AUTH_TOKEN)
+# in .env or environment variables so this file can be committed safely.
+
+backend: gdrive # gdrive | graph | memory
+
+gdrive:
+  rootFolderId: your-google-drive-folder-id
+
+# graph:
+#   tenantId: your-entra-tenant-id
+#   driveId: your-onedrive-or-sharepoint-drive-id
+#   rootPath: Shared Documents/workspace
+
+server:
+  host: 0.0.0.0
+  port: 8787
+  allowUnauthenticated: false
+  # allowedOrigins:
+  #   - https://example.com
+  # maxHttpBodyBytes: 5242880
+
+overwriteWatch:
+  # off (default) | log (structured warning) | sidecar (warning + <name>.conflict-<utc>.<ext>)
+  mode: sidecar
+  # mcp (only recent MCP writes; 0 API calls when idle)
+  # all (also catches non-MCP <-> non-MCP overwrites; 1 global changes.list call/interval)
+  scope: all
+  intervalMs: 60000
+  ttlMs: 86400000
+  nonMcpWindowMs: 600000

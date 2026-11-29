@@ -1,14 +1,20 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { MemoryBackend } from "../src/backends/memory.ts";
 import {
   buildConflictSidecarPath,
   type DriveChangesPage,
+  type DriveRevisionInfo,
   type DriveWriteRecord,
   isBlindOverwrite,
   OverwriteWatcher,
   parseWatchMode,
+  parseWatchScope,
   type WatchableDriveBackend,
 } from "../src/watcher.ts";
+import { loadYamlConfig, mergeYamlWithEnv } from "../src/yaml-config.ts";
 
 class FakeWatchableBackend extends MemoryBackend implements WatchableDriveBackend {
   private listener: ((rec: DriveWriteRecord) => void) | null = null;
@@ -16,6 +22,9 @@ class FakeWatchableBackend extends MemoryBackend implements WatchableDriveBacken
   listChangesCalls = 0;
   pendingChanges: DriveChangesPage[] = [];
   fileHeads = new Map<string, { content: string; headRevisionId: string }>();
+  relativePaths = new Map<string, string | null>();
+  revisionsByFile = new Map<string, DriveRevisionInfo[]>();
+  revisionContent = new Map<string, string>();
 
   setWriteListener(listener: ((record: DriveWriteRecord) => void) | null): void {
     this.listener = listener;
@@ -39,6 +48,20 @@ class FakeWatchableBackend extends MemoryBackend implements WatchableDriveBacken
     const head = this.fileHeads.get(fileId);
     if (!head) throw new Error(`Missing fake head for ${fileId}`);
     return head;
+  }
+
+  async resolveRelativePathById(fileId: string): Promise<string | null> {
+    return this.relativePaths.get(fileId) ?? null;
+  }
+
+  async listRevisions(fileId: string): Promise<DriveRevisionInfo[]> {
+    return this.revisionsByFile.get(fileId) ?? [];
+  }
+
+  async readRevision(fileId: string, revisionId: string): Promise<string> {
+    const text = this.revisionContent.get(`${fileId}:${revisionId}`);
+    if (text === undefined) throw new Error(`Missing revision ${fileId}:${revisionId}`);
+    return text;
   }
 }
 
@@ -184,5 +207,76 @@ describe("OverwriteWatcher", () => {
     const detected = await watcher.pollOnce();
     expect(detected).toHaveLength(0);
     expect(watcher.getStatus().detectedConflicts).toBe(0);
+  });
+
+  it("detects non-MCP <-> non-MCP blind overwrites when scope is all", async () => {
+    const backend = new FakeWatchableBackend();
+    const now = new Date("2026-11-29T19:30:00.000Z").getTime();
+    const watcher = new OverwriteWatcher({
+      backend,
+      mode: "sidecar",
+      scope: "all",
+      logger: () => {},
+      nowFn: () => now,
+    });
+
+    backend.relativePaths.set("non-mcp-1", "notes/daily.md");
+    backend.revisionsByFile.set("non-mcp-1", [
+      { id: "r1", modifiedTime: "2026-11-29T19:20:00.000Z" },
+      { id: "r2", modifiedTime: "2026-11-29T19:29:00.000Z" },
+      { id: "r3", modifiedTime: "2026-11-29T19:29:15.000Z" },
+    ]);
+    backend.revisionContent.set("non-mcp-1:r1", "# Daily\n- item 1\n");
+    backend.revisionContent.set("non-mcp-1:r2", "# Daily\n- item 1\n- added on Android\n");
+    backend.revisionContent.set("non-mcp-1:r3", "# Daily\n- item 1\n- added on Mac\n");
+
+    backend.pendingChanges.push({
+      changes: [{ fileId: "non-mcp-1", file: { id: "non-mcp-1", mimeType: "text/markdown", headRevisionId: "r3" } }],
+      newStartPageToken: "tok-2",
+    });
+
+    const detected = await watcher.pollOnce();
+    expect(detected).toHaveLength(1);
+    expect(detected[0]?.source).toBe("non_mcp");
+    expect(detected[0]?.sidecarPath).toBe("notes/daily.conflict-20261129T193000Z.md");
+    const saved = await backend.read("notes/daily.conflict-20261129T193000Z.md");
+    expect(saved.content).toBe("# Daily\n- item 1\n- added on Android\n");
+  });
+});
+
+describe("YAML config & parseWatchScope", () => {
+  it("validates scope values and merges YAML with env precedence", () => {
+    expect(parseWatchScope(undefined)).toBe("mcp");
+    expect(parseWatchScope("all")).toBe("all");
+    expect(() => parseWatchScope("bad")).toThrow(/Unsupported OVERWRITE_WATCH_SCOPE/);
+
+    const dir = mkdtempSync(join(tmpdir(), "cdm-yaml-"));
+    try {
+      const cfgPath = join(dir, "config.yaml");
+      writeFileSync(
+        cfgPath,
+        [
+          "backend: gdrive",
+          "gdrive:",
+          "  rootFolderId: folder-123",
+          "server:",
+          "  port: 9000",
+          "overwriteWatch:",
+          "  mode: sidecar",
+          "  scope: all",
+          "  intervalMs: 30000",
+        ].join("\n"),
+      );
+      const parsed = loadYamlConfig(cfgPath);
+      const merged = mergeYamlWithEnv(parsed, { PORT: "8787" });
+      expect(merged.STORAGE_BACKEND).toBe("gdrive");
+      expect(merged.DRIVE_ROOT_FOLDER_ID).toBe("folder-123");
+      expect(merged.PORT).toBe("8787"); // env wins over YAML
+      expect(merged.OVERWRITE_WATCH_MODE).toBe("sidecar");
+      expect(merged.OVERWRITE_WATCH_SCOPE).toBe("all");
+      expect(merged.OVERWRITE_WATCH_INTERVAL_MS).toBe("30000");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
