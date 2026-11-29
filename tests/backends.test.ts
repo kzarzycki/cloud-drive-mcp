@@ -140,6 +140,111 @@ describe("GoogleDriveBackend (mocked fetch)", () => {
       expect((e as Error).message).not.toContain("SECRET_INTERNAL_STACK_TRACE");
     }
   });
+
+  test("serializes concurrent folder creation, rejects duplicates/native/binary files, handles ':' in rev, coalesces token refresh", async () => {
+    let tokenCalls = 0;
+    let folderCreates = 0;
+    const folders = new Map<string, string>();
+    const createdFiles = new Map<string, { id: string; content: string }>();
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("oauth2.googleapis.com/token")) {
+        tokenCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return Response.json({ access_token: "tok-shared", expires_in: 3600 });
+      }
+      if (url.includes("/drive/v3/files?") && (!init?.method || init.method === "GET")) {
+        const q = new URL(url).searchParams.get("q") ?? "";
+        if (q.includes("name = 'dup.txt'")) {
+          return Response.json({
+            files: [
+              { id: "d1", name: "dup.txt", mimeType: "text/plain" },
+              { id: "d2", name: "dup.txt", mimeType: "text/plain" },
+            ],
+          });
+        }
+        if (q.includes("name = 'gdoc'")) {
+          return Response.json({
+            files: [{ id: "g1", name: "gdoc", mimeType: "application/vnd.google-apps.document" }],
+          });
+        }
+        if (q.includes("name = 'bin.dat'")) {
+          return Response.json({
+            files: [{ id: "b1", name: "bin.dat", mimeType: "application/octet-stream", size: "3" }],
+          });
+        }
+        if (q.includes("name = 'colonrev.txt'")) {
+          return Response.json({
+            files: [
+              {
+                id: "c1",
+                name: "colonrev.txt",
+                mimeType: "text/plain",
+                size: "2",
+                headRevisionId: "rev:with:colons",
+              },
+            ],
+          });
+        }
+        if (q.includes("name = 'newdir'")) {
+          const id = folders.get("newdir");
+          return Response.json({
+            files: id ? [{ id, name: "newdir", mimeType: "application/vnd.google-apps.folder" }] : [],
+          });
+        }
+        return Response.json({ files: [] });
+      }
+      if (url.includes("/upload/drive/v3/files?") && init?.method === "POST") {
+        const id = `f-${createdFiles.size + 1}`;
+        createdFiles.set(id, { id, content: String(init.body ?? "") });
+        return Response.json({ id, name: id, mimeType: "text/plain", headRevisionId: "r1" });
+      }
+      if (url.includes("/drive/v3/files?") && init?.method === "POST") {
+        folderCreates += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        const body = JSON.parse(String(init.body)) as { name: string };
+        const id = `folder-${folderCreates}`;
+        folders.set(body.name, id);
+        return Response.json({ id });
+      }
+      if (url.includes("/drive/v3/files/b1?alt=media")) {
+        return new Response(new Uint8Array([0xff, 0xfe, 0x00]), { status: 200 });
+      }
+      if (url.includes("/drive/v3/files/c1?alt=media")) {
+        return new Response("hi", { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${init?.method ?? "GET"} ${url}`);
+    };
+
+    const backend = new GoogleDriveBackend({
+      rootFolderId: "root-id",
+      clientId: "cid",
+      clientSecret: "csec", // pragma: allowlist secret
+      refreshToken: "rtok",
+      fetchFn: mockFetch,
+    });
+
+    // Concurrent creates in a brand-new folder -> only 1 token refresh & 1 folder creation
+    await Promise.all([backend.create("newdir/a.txt", "a"), backend.create("newdir/b.txt", "b")]);
+    expect(tokenCalls).toBe(1);
+    expect(folderCreates).toBe(1);
+
+    // Duplicate name rejected explicitly
+    await expect(backend.read("dup.txt")).rejects.toMatchObject({ code: "DUPLICATE_NAME" });
+
+    // Google Workspace native file rejected
+    await expect(backend.read("gdoc")).rejects.toMatchObject({ code: "UNSUPPORTED_FILE_TYPE" });
+
+    // Non-UTF-8 binary file rejected cleanly
+    await expect(backend.read("bin.dat")).rejects.toMatchObject({ code: "UNSUPPORTED_FILE_TYPE" });
+
+    // headRevisionId containing ':' uses lastIndexOf(':') for CAS matching
+    const readColon = await backend.read("colonrev.txt");
+    expect(backend.versionMatches(readColon.meta.version, `other:rev:${readColon.meta.version.split(":").pop()}`)).toBe(
+      true,
+    );
+  });
 });
 
 describe("SharePointGraphBackend (mocked fetch)", () => {
@@ -259,5 +364,37 @@ describe("SharePointGraphBackend (mocked fetch)", () => {
     const created = await createBackend.create("ok.md", "hi", "text/markdown");
     expect(created.version).toBe('"etag-1"');
     expect(seenContentType).toBe("text/markdown; charset=UTF-8");
+  });
+
+  test("coalesces concurrent Graph OAuth token refreshes", async () => {
+    let tokenCalls = 0;
+    const backend = new SharePointGraphBackend({
+      tenantId: "tenant-1",
+      clientId: "cid",
+      clientSecret: "csec", // pragma: allowlist secret
+      driveId: "drive-1",
+      rootPath: "workspace",
+      fetchFn: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("login.microsoftonline.com")) {
+          tokenCalls += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          return Response.json({ access_token: "graph-tok", expires_in: 3600 });
+        }
+        if (url.endsWith("/content")) {
+          return new Response("hello", { status: 200 });
+        }
+        return Response.json({
+          id: "i1",
+          name: "a.md",
+          size: 5,
+          eTag: '"e1"',
+          file: { mimeType: "text/markdown" },
+        });
+      },
+    });
+
+    await Promise.all([backend.read("a.md"), backend.read("b.md")]);
+    expect(tokenCalls).toBe(1);
   });
 });

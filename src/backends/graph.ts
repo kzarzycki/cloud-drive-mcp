@@ -61,6 +61,7 @@ export class SharePointGraphBackend implements StorageBackend {
   private readonly rootPrefix: string;
   private accessToken: string | null = null;
   private tokenExpiresAt = 0;
+  private tokenPromise: Promise<string> | null = null;
 
   constructor(cfg: SharePointGraphConfig) {
     if (!cfg.driveId) throw new CloudDriveError("CONFIG_ERROR", "GRAPH_DRIVE_ID is required");
@@ -92,6 +93,17 @@ export class SharePointGraphBackend implements StorageBackend {
     if (this.accessToken && now < this.tokenExpiresAt - 5 * 60_000) {
       return this.accessToken;
     }
+    if (this.tokenPromise) {
+      return this.tokenPromise;
+    }
+    this.tokenPromise = this.refreshAccessToken().finally(() => {
+      this.tokenPromise = null;
+    });
+    return this.tokenPromise;
+  }
+
+  private async refreshAccessToken(): Promise<string> {
+    const now = Date.now();
     const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(this.cfg.tenantId)}/oauth2/v2.0/token`;
     const body = this.cfg.refreshToken
       ? new URLSearchParams({

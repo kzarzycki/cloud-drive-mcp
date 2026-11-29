@@ -262,4 +262,32 @@ describe("MCP tools & optimistic concurrency", () => {
     });
     expect(res.isError).toBe(true);
   });
+
+  test("patch_file verifies expected_version before checking old_text (returns CONFLICT, not PATCH_NOT_FOUND)", async () => {
+    const backend = new MemoryBackend({ initialFiles: { "doc.md": "alpha beta\n" } });
+    const { client } = await connectPair(backend);
+
+    const v1 = parseResult(await client.callTool({ name: "read_file", arguments: { path: "doc.md" } })).data
+      .version as string;
+
+    // Concurrent edit removes "alpha"
+    const updated = parseResult(
+      await client.callTool({
+        name: "write_file",
+        arguments: { path: "doc.md", content: "gamma delta\n", expected_version: v1 },
+      }),
+    );
+    expect(updated.isError).toBe(false);
+
+    // Stale patch targeting removed "alpha" must return CONFLICT, not PATCH_NOT_FOUND
+    const stalePatch = parseResult(
+      await client.callTool({
+        name: "patch_file",
+        arguments: { path: "doc.md", old_text: "alpha", new_text: "omega", expected_version: v1 },
+      }),
+    );
+    expect(stalePatch.isError).toBe(true);
+    expect(stalePatch.data.error).toBe("CONFLICT");
+    expect(stalePatch.data.current_version).toBe(updated.data.version);
+  });
 });

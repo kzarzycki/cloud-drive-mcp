@@ -1,3 +1,4 @@
+import { KeyedMutex } from "../lock.ts";
 import {
   AlreadyExistsError,
   CloudDriveError,
@@ -21,6 +22,20 @@ const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+const GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps.";
+
+function extractCasHash(version: string): string {
+  const idx = version.lastIndexOf(":");
+  return idx === -1 ? version : version.slice(idx + 1);
+}
+
+function decodeUtf8Strict(bytes: Uint8Array, path: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new CloudDriveError("UNSUPPORTED_FILE_TYPE", `File '${path}' is not valid UTF-8 text`, { path });
+  }
+}
 
 export interface GoogleDriveConfig {
   rootFolderId: string;
@@ -54,8 +69,10 @@ function escapeDriveQueryValue(val: string): string {
 export class GoogleDriveBackend implements StorageBackend {
   private readonly cfg: GoogleDriveConfig;
   private readonly fetchFn: typeof fetch;
+  private readonly folderMutex = new KeyedMutex();
   private accessToken: string | null = null;
   private tokenExpiresAt = 0;
+  private tokenPromise: Promise<string> | null = null;
 
   constructor(cfg: GoogleDriveConfig) {
     if (!cfg.rootFolderId) throw new CloudDriveError("CONFIG_ERROR", "DRIVE_ROOT_FOLDER_ID is required");
@@ -63,11 +80,27 @@ export class GoogleDriveBackend implements StorageBackend {
     this.fetchFn = cfg.fetchFn ?? fetch;
   }
 
+  versionMatches(currentVersion: string, expectedVersion: string): boolean {
+    if (currentVersion === expectedVersion) return true;
+    return extractCasHash(currentVersion) === extractCasHash(expectedVersion);
+  }
+
   private async getAccessToken(): Promise<string> {
     const now = Date.now();
     if (this.accessToken && now < this.tokenExpiresAt - 5 * 60_000) {
       return this.accessToken;
     }
+    if (this.tokenPromise) {
+      return this.tokenPromise;
+    }
+    this.tokenPromise = this.refreshAccessToken().finally(() => {
+      this.tokenPromise = null;
+    });
+    return this.tokenPromise;
+  }
+
+  private async refreshAccessToken(): Promise<string> {
+    const now = Date.now();
     const body = new URLSearchParams({
       client_id: this.cfg.clientId,
       client_secret: this.cfg.clientSecret,
@@ -114,7 +147,15 @@ export class GoogleDriveBackend implements StorageBackend {
     });
     const res = await this.apiRequest(`${DRIVE_API}/files?${params}`);
     const data = (await res.json()) as { files?: DriveFileResource[] };
-    return data.files?.[0] ?? null;
+    const files = data.files ?? [];
+    if (files.length > 1) {
+      throw new CloudDriveError(
+        "DUPLICATE_NAME",
+        `Duplicate Drive entries named '${name}' found under parent '${parentId}'`,
+        { parent_id: parentId, name, count: files.length },
+      );
+    }
+    return files[0] ?? null;
   }
 
   private async listChildren(parentId: string): Promise<DriveFileResource[]> {
@@ -155,26 +196,34 @@ export class GoogleDriveBackend implements StorageBackend {
   private async ensureFolderPath(segments: string[]): Promise<string> {
     let parentId = this.cfg.rootFolderId;
     for (const segment of segments) {
-      const existing = await this.findChild(parentId, segment);
-      if (existing) {
-        if (existing.mimeType !== FOLDER_MIME) {
-          throw new CloudDriveError("NOT_A_FOLDER", `Path segment '${segment}' is a file, not a folder`);
+      parentId = await this.folderMutex.runExclusive(`${parentId}/${segment}`, async () => {
+        const existing = await this.findChild(parentId, segment);
+        if (existing) {
+          if (existing.mimeType !== FOLDER_MIME) {
+            throw new CloudDriveError("NOT_A_FOLDER", `Path segment '${segment}' is a file, not a folder`);
+          }
+          return existing.id;
         }
-        parentId = existing.id;
-      } else {
         const res = await this.apiRequest(`${DRIVE_API}/files?fields=id&supportsAllDrives=true`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name: segment, mimeType: FOLDER_MIME, parents: [parentId] }),
         });
         const created = (await res.json()) as { id: string };
-        parentId = created.id;
-      }
+        return created.id;
+      });
     }
     return parentId;
   }
 
   private async downloadContent(item: DriveFileResource, path: string, maxBytes: number): Promise<string> {
+    if (item.mimeType.startsWith(GOOGLE_APPS_MIME_PREFIX)) {
+      throw new CloudDriveError(
+        "UNSUPPORTED_FILE_TYPE",
+        `Google Workspace native file '${path}' (${item.mimeType}) is not supported`,
+        { path, mime_type: item.mimeType },
+      );
+    }
     const declaredSize = item.size ? Number(item.size) : 0;
     if (Number.isFinite(declaredSize) && declaredSize > maxBytes) {
       throw new OversizedFileError(path, declaredSize, maxBytes);
@@ -187,7 +236,7 @@ export class GoogleDriveBackend implements StorageBackend {
       if (buf.byteLength > maxBytes) {
         throw new OversizedFileError(path, buf.byteLength, maxBytes);
       }
-      return new TextDecoder("utf-8").decode(buf);
+      return decodeUtf8Strict(buf, path);
     }
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -212,7 +261,7 @@ export class GoogleDriveBackend implements StorageBackend {
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return new TextDecoder("utf-8").decode(merged);
+    return decodeUtf8Strict(merged, path);
   }
 
   private async toFileMeta(path: string, resource: DriveFileResource, content: string): Promise<FileMeta> {
@@ -342,10 +391,8 @@ export class GoogleDriveBackend implements StorageBackend {
 
     const currentContent = await this.downloadContent(item, path, DEFAULT_MAX_WRITE_BYTES);
     const currentMeta = await this.toFileMeta(path, item, currentContent);
-    const expectedHash = expectedVersion.includes(":") ? expectedVersion.split(":")[1] : expectedVersion;
-    const currentHash = currentMeta.version.split(":")[1];
 
-    if (currentMeta.version !== expectedVersion && currentHash !== expectedHash) {
+    if (!this.versionMatches(currentMeta.version, expectedVersion)) {
       throw new ConflictError(path, expectedVersion, currentMeta.version, currentContent);
     }
 
@@ -371,10 +418,8 @@ export class GoogleDriveBackend implements StorageBackend {
 
     const currentContent = await this.downloadContent(item, path, DEFAULT_MAX_WRITE_BYTES);
     const currentMeta = await this.toFileMeta(path, item, currentContent);
-    const expectedHash = expectedVersion.includes(":") ? expectedVersion.split(":")[1] : expectedVersion;
-    const currentHash = currentMeta.version.split(":")[1];
 
-    if (currentMeta.version !== expectedVersion && currentHash !== expectedHash) {
+    if (!this.versionMatches(currentMeta.version, expectedVersion)) {
       throw new ConflictError(path, expectedVersion, currentMeta.version, currentContent);
     }
 

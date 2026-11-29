@@ -178,10 +178,12 @@ export class MemoryBackend implements StorageBackend {
     if (file.version !== expectedVersion) {
       throw new ConflictError(path, expectedVersion, file.version, file.content);
     }
-    file.rev += 1;
+    const nextRev = file.rev + 1;
+    const nextVersion = await this.computeVersion(nextRev, content);
+    file.rev = nextRev;
     file.content = content;
     file.modifiedAt = new Date().toISOString();
-    file.version = await this.computeVersion(file.rev, content);
+    file.version = nextVersion;
     return this.toMeta(file);
   }
 
