@@ -9,39 +9,85 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { createBackendFromEnv, type EnvRecord } from "./config.ts";
 import { KeyedMutex } from "./lock.ts";
 import { buildServer } from "./server.ts";
-import type { StorageBackend } from "./types.ts";
+import {
+  CloudDriveError,
+  constantTimeEqual,
+  DEFAULT_MAX_HTTP_BODY_BYTES,
+  isOriginAllowed,
+  parseAllowedOrigins,
+  type StorageBackend,
+} from "./types.ts";
 
 export interface HttpServerOptions {
   backend?: StorageBackend;
   authToken?: string;
+  allowUnauthenticated?: boolean;
+  allowedOrigins?: string[];
+  maxBodyBytes?: number;
   host?: string;
   port?: number;
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+class HttpStatusError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
   }
-  return diff === 0;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage, maxBodyBytes: number): Promise<unknown> {
+  const contentLengthHeader = req.headers["content-length"];
+  if (contentLengthHeader !== undefined) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBodyBytes) {
+      throw new HttpStatusError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds limit of ${maxBodyBytes} bytes`);
+    }
+  }
+
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    totalBytes += buf.byteLength;
+    if (totalBytes > maxBodyBytes) {
+      throw new HttpStatusError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds limit of ${maxBodyBytes} bytes`);
+    }
+    chunks.push(buf);
   }
   if (chunks.length === 0) return undefined;
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return undefined;
-  return JSON.parse(raw);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpStatusError(400, "BAD_REQUEST", "Invalid JSON request body");
+  }
 }
 
 export function createHttpServer(options: HttpServerOptions = {}): Server {
   const backend = options.backend ?? createBackendFromEnv(process.env as EnvRecord);
   const mutex = new KeyedMutex();
-  const authToken = options.authToken ?? process.env.MCP_AUTH_TOKEN?.trim() ?? "";
+  const authToken = (options.authToken ?? process.env.MCP_AUTH_TOKEN ?? "").trim();
+  const allowUnauthenticated = options.allowUnauthenticated ?? process.env.ALLOW_UNAUTHENTICATED === "true";
+  const allowedOrigins = options.allowedOrigins ?? parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+  const envMaxBody = process.env.MAX_HTTP_BODY_BYTES ? Number(process.env.MAX_HTTP_BODY_BYTES) : undefined;
+  const maxBodyBytes =
+    options.maxBodyBytes ??
+    (envMaxBody && Number.isFinite(envMaxBody) && envMaxBody > 0 ? envMaxBody : DEFAULT_MAX_HTTP_BODY_BYTES);
+
+  if (!authToken) {
+    if (!allowUnauthenticated) {
+      throw new CloudDriveError(
+        "CONFIG_ERROR",
+        "MCP_AUTH_TOKEN is required unless ALLOW_UNAUTHENTICATED=true is explicitly set",
+      );
+    }
+    console.warn("WARNING: cloud-drive-mcp HTTP server running WITHOUT authentication (ALLOW_UNAUTHENTICATED=true)");
+  }
 
   return createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
@@ -58,16 +104,22 @@ export function createHttpServer(options: HttpServerOptions = {}): Server {
         return;
       }
 
+      if (!isOriginAllowed(req.headers.origin, url.origin, allowedOrigins)) {
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end("Forbidden: Origin not allowed");
+        return;
+      }
+
       if (authToken) {
         const auth = req.headers.authorization ?? "";
-        if (!timingSafeEqual(auth, `Bearer ${authToken}`)) {
+        if (!(await constantTimeEqual(auth, `Bearer ${authToken}`))) {
           res.writeHead(401, { "Content-Type": "text/plain" });
           res.end("Unauthorized");
           return;
         }
       }
 
-      const body = req.method === "POST" ? await readJsonBody(req) : undefined;
+      const body = req.method === "POST" ? await readJsonBody(req, maxBodyBytes) : undefined;
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       const mcp = buildServer({ backend, mutex });
       await mcp.connect(transport);
@@ -78,9 +130,14 @@ export function createHttpServer(options: HttpServerOptions = {}): Server {
       }
     } catch (err) {
       if (!res.headersSent) {
-        const message = err instanceof Error ? err.message : String(err);
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "BAD_REQUEST", message }));
+        if (err instanceof HttpStatusError) {
+          res.writeHead(err.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: err.code, message: err.message }));
+          return;
+        }
+        console.error("Unhandled HTTP server error:", err);
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "INTERNAL_ERROR", message: "Internal Server Error" }));
       }
     }
   });

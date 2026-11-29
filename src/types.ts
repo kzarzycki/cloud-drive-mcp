@@ -89,25 +89,46 @@ export class OversizedFileError extends CloudDriveError {
   }
 }
 
+export const DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_WRITE_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MAX_HTTP_BODY_BYTES = 5 * 1024 * 1024;
+
+/** Strict RFC 6838 MIME type (`type/subtype`, no parameters or control characters). */
+export const MIME_TYPE_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,126}$/;
+
+/**
+ * Validates a MIME type against RFC 6838 and rejects control characters / header injection.
+ */
+export function validateMimeType(mimeType: string): string {
+  if (!MIME_TYPE_REGEX.test(mimeType)) {
+    throw new CloudDriveError("INVALID_MIME_TYPE", `Invalid MIME type: ${mimeType}`);
+  }
+  return mimeType;
+}
+
 /**
  * Strictly normalizes a relative path inside the jailed root folder.
- * Rejects path traversal (".."), leading/trailing slashes, backslashes, and control chars.
+ * Rejects path traversal (".."), leading/trailing slashes, backslashes,
+ * ASCII control characters (\x00-\x1f, \x7f), and leading/trailing whitespace on segments.
  */
 export function normalizeRelativePath(input: string, allowEmpty = false): string {
-  if (input.includes("\0") || input.includes("\\")) {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejecting ASCII control chars
+  if (/[\x00-\x1f\x7f\\]/.test(input)) {
     throw new PathValidationError(`Path contains forbidden characters: ${input}`);
   }
-  const trimmed = input.trim();
-  if (trimmed === "" || trimmed === "." || trimmed === "/") {
+  if (input === "" || input === "." || input === "/") {
     if (allowEmpty) return "";
     throw new PathValidationError("Path must not be empty");
   }
-  if (trimmed.startsWith("/")) {
+  if (input.startsWith("/")) {
     throw new PathValidationError(`Absolute paths are not allowed: ${input}`);
   }
-  const segments = trimmed.split("/");
+  const segments = input.split("/");
   const clean: string[] = [];
   for (const seg of segments) {
+    if (seg !== seg.trim()) {
+      throw new PathValidationError(`Path segment must not have leading or trailing whitespace: ${input}`);
+    }
     if (seg === "" || seg === ".") {
       throw new PathValidationError(`Invalid empty or '.' segment in path: ${input}`);
     }
@@ -123,6 +144,50 @@ export async function sha256Hex(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Constant-time string equality via SHA-256 pre-hashing so input length is not leaked.
+ */
+export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const [digestA, digestB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(digestA);
+  const bytesB = new Uint8Array(digestB);
+  let diff = 0;
+  for (let i = 0; i < bytesA.length; i++) {
+    diff |= bytesA[i] ^ bytesB[i];
+  }
+  return diff === 0;
+}
+
+export function parseAllowedOrigins(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+/**
+ * Validates the HTTP Origin header per the MCP Streamable HTTP specification.
+ * Requests without an Origin header (non-browser clients) are allowed.
+ * When an Origin header is present, it must match either the explicit allowlist
+ * (if configured) or the request's own origin (same-origin).
+ */
+export function isOriginAllowed(
+  origin: string | null | undefined,
+  requestOrigin: string,
+  allowedOrigins?: readonly string[],
+): boolean {
+  if (!origin) return true;
+  if (allowedOrigins && allowedOrigins.length > 0) {
+    return allowedOrigins.includes(origin);
+  }
+  return origin === requestOrigin;
 }
 
 export function inferMimeType(path: string): string {
