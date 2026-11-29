@@ -8,7 +8,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createBackendFromEnv, type EnvRecord } from "./config.ts";
 import { KeyedMutex } from "./lock.ts";
-import { buildServer } from "./server.ts";
+import { buildServer, isMainModule } from "./server.ts";
 import {
   CloudDriveError,
   constantTimeEqual,
@@ -156,7 +156,7 @@ export function startHttpServer(options: HttpServerOptions = {}): Promise<{ serv
   });
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainModule(import.meta.url, process.argv[1])) {
   void startHttpServer().then(({ url }) => {
     console.log(`cloud-drive-mcp listening on ${url}/mcp`);
   });

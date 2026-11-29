@@ -1,6 +1,9 @@
+#!/usr/bin/env node
 /**
  * cloud-drive-mcp: Scoped, version-checked MCP server for Google Drive, OneDrive, and SharePoint.
  */
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -96,7 +99,8 @@ export function buildServer(options: BuildServerOptions = {}): McpServer {
   server.registerTool(
     "search_files",
     {
-      description: "Search for files inside the jailed workspace root by name or content.",
+      description:
+        "Search for files inside the jailed workspace root by path/filename (Google Drive and Microsoft Graph backends match file paths only; the in-memory test backend also matches content).",
       inputSchema: {
         query: z.string().min(1).describe("Case-insensitive search query."),
         path: z.string().default("").describe("Optional relative folder prefix to scope the search."),
@@ -306,6 +310,15 @@ export async function main(): Promise<void> {
   await buildServer({ backend }).connect(new StdioServerTransport());
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+export function isMainModule(metaUrl: string, argv1: string | undefined): boolean {
+  if (!argv1) return false;
+  try {
+    return metaUrl === pathToFileURL(realpathSync(argv1)).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(import.meta.url, process.argv[1])) {
   void main();
 }

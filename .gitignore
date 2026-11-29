@@ -3,14 +3,10 @@
 .env.*
 !.env.example
 
-# Coding-agent generated/cache state
+# Local tool state
 apm_modules/
 fnox.local.toml
-
-# Agents' worktrees
 .worktrees/
-
-# The engineering loop's briefs, verifier reports and repros
 tmp/
 
 # OS / editor

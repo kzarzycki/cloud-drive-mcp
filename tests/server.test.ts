@@ -2,7 +2,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, test } from "vitest";
 import { MemoryBackend } from "../src/backends/memory.ts";
-import { buildServer } from "../src/server.ts";
+import { buildServer, isMainModule } from "../src/server.ts";
 import {
   CloudDriveError,
   constantTimeEqual,
@@ -314,5 +314,11 @@ describe("MCP tools & optimistic concurrency", () => {
       });
       expect(d.isError).toBe(true);
     }
+  });
+
+  test("isMainModule handles missing, nonexistent, and matching file paths", () => {
+    expect(isMainModule(import.meta.url, undefined)).toBe(false);
+    expect(isMainModule(import.meta.url, "/nonexistent/path/to/file.ts")).toBe(false);
+    expect(isMainModule(import.meta.url, import.meta.filename)).toBe(true);
   });
 });

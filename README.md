@@ -23,7 +23,7 @@ Cloud drive sync clients (Google Drive for Desktop, OneDrive) and raw Drive API 
 | Tool | Purpose |
 |---|---|
 | `list_tree` | List files and folders under a relative path (`depth` 1–5). |
-| `search_files` | Case-insensitive search scoped to the jailed workspace root. |
+| `search_files` | Case-insensitive filename/path search scoped to the jailed workspace root. |
 | `read_file` | Read UTF-8 text and return `{ content, version, size, modified_at }`. |
 | `write_file` | Create (`expected_version: null`) or compare-and-swap overwrite under per-path lock. |
 | `patch_file` | Replace a unique substring under per-path lock + `expected_version`. |

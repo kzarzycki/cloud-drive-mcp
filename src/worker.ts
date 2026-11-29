@@ -143,7 +143,11 @@ export class WorkspaceCoordinator {
       mutex: this.mutex,
     });
     await server.connect(transport);
-    return transport.handleRequest(forwardRequest);
+    try {
+      return await transport.handleRequest(forwardRequest);
+    } finally {
+      await server.close();
+    }
   }
 }
 
