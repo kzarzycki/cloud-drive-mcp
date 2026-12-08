@@ -5,8 +5,12 @@
 
 # Local tool state
 apm_modules/
+# agent:intake's patches: the maintainer ports or drops each one.
+.agent-intake/
 fnox.local.toml
 .worktrees/
+
+# Agents' briefs, reports and repros
 tmp/
 
 # OS / editor
