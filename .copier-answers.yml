@@ -1,7 +1,7 @@
 # Records the answers used to generate this project.
 # Do not edit by hand — `copier update` rewrites it. Edit the template instead.
 _commit: v0.14.2
-_src_path: /Users/personal/dev/project-templates
+_src_path: gh:kzarzycki/project-templates
 agent_layer_mode: compiled
 author: Krzysztof Zarzycki
 description: Scoped, version-checked Streamable HTTP MCP server for Google Drive,
