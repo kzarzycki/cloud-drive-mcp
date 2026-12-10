@@ -1,13 +1,12 @@
 # Records the answers used to generate this project.
 # Do not edit by hand — `copier update` rewrites it. Edit the template instead.
-_commit: v0.14.2
+_commit: v0.21.0-dev.3
 _src_path: gh:kzarzycki/project-templates
-agent_layer_mode: compiled
 author: Krzysztof Zarzycki
+default_branch: main
 description: Scoped, version-checked Streamable HTTP MCP server for Google Drive,
     OneDrive, and SharePoint.
 email: k.zarzycki@gmail.com
-engineering_loop: true
 github_repository: kzarzycki/cloud-drive-mcp
 include_agent_layer: true
 include_ci: true
@@ -17,6 +16,7 @@ include_fnox: true
 include_mise: true
 language: node
 license: MIT
+loop: true
 merge_queue: false
 node_version: '24'
 project_name: cloud-drive-mcp
