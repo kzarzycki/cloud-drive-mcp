@@ -1,5 +1,5 @@
 [tools]
-node = "24"
+node = "26"
 pre-commit = "4.6.0"
 uv = "0.11.29"  # mise installs the pipx: tools with uv
 # The lint: tasks' tools; each version lives only here.
