@@ -1,6 +1,5 @@
 ---
-trigger: glob
-globs: "**"
+trigger: always_on
 ---
 
 # cloud-drive-mcp
