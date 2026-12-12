@@ -565,7 +565,7 @@ dependencies:
   is_virtual: true
   depth: 2
   resolved_by: kzarzycki/agent-skills
-  package_type: skill_bundle
+  package_type: marketplace_plugin
   deployed_files:
   - .agents/skills/gatekeeper
   - .agents/skills/gatekeeper/SKILL.md
