@@ -9,7 +9,7 @@ Two stages: `intent` (hygiene, a title and a body, labels) and `spec` (the size-
 `Acceptance` or `Before merge` heading. `lint()` returns a Result; `payload()` its JSON for the Stage 2 verifier. The
 rules, by id:
 
-    HYG-001  the text names a term of the deny list (LOOP_DENY_LIST; an Omnigent session link is let through)
+    HYG-001  the text names a term of the deny list (LOOP_DENY_LIST; a chat link is let through)
     HYG-002  public_repo_hygiene: a local user path or a private hostname or address outside a fenced block
     HYG-003  unedited placeholder text (a TODO, TBD or <...> line), or a required section left empty
     LBL-001  with the tracker's labels: exactly one known kind:* and at least one known area:* (warning in intent)
@@ -81,6 +81,7 @@ BANNER = re.compile(r"\A\s*> 🤖 AI[^\n]*\n\s*")
 COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t#]*$")
+RULE = re.compile(r"^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 BULLET = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?(.*)$")
 
 # canonical section names, by the heading text that names them (lower case)
@@ -258,13 +259,17 @@ def parse_sections(text: str) -> dict[str, str]:
     """The canonical sections of a spec, each name's text. A heading outside fenced code names a section at any level
     (`### Problem` from an issue form, `## Before merge` written flat, which implies `Acceptance`); an unknown heading
     deeper than the section it sits in stays part of it, one at its level or above ends it. A leading AI banner is
-    skipped."""
+    skipped. A thematic break (`---`, `***`, `___`) outside fenced code ends the section, so a trailing footer after
+    one is not part of it."""
     raw = strip_banner(text).split("\n")
     shown = unfenced("\n".join(raw))
     sections: dict[str, list[str]] = {}
     current: str | None = None
     level = 0
     for line, plain in zip(raw, shown):
+        if RULE.match(plain):
+            current = None
+            continue
         head = HEADING.match(plain)
         if head:
             depth, name = len(head[1]), canonical(head[2])
@@ -412,7 +417,7 @@ def hygiene(
     if policy.get("public_repo_hygiene"):
         for where, text in texts:
             for number, line in enumerate(unfenced(text), 1):
-                line = denylist.SESSION_LINK.sub(" ", line)
+                line = denylist.CHAT_LINK.sub(" ", line)
                 for kind, pattern in PRIVATE:
                     if hit := pattern.search(line):
                         result.add(
