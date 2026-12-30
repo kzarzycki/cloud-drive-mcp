@@ -1,7 +1,8 @@
 # Records the answers used to generate this project.
 # Do not edit by hand — `copier update` rewrites it. Edit the template instead.
-_commit: v0.21.0-dev.3
+_commit: v0.40.0
 _src_path: gh:kzarzycki/project-templates
+approval_friction: low
 author: Krzysztof Zarzycki
 default_branch: main
 description: Scoped, version-checked Streamable HTTP MCP server for Google Drive,
@@ -19,5 +20,7 @@ license: MIT
 loop: true
 merge_queue: false
 node_version: '24'
+own_skills: []
 project_name: cloud-drive-mcp
 project_type: ai/mcp
+skills: committed
