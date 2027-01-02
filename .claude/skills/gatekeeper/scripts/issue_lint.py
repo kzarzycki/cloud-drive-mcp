@@ -1,15 +1,15 @@
 """issue_lint.py: the deterministic linter of an issue or its spec, and the seam a Stage 2 agentic spec verifier reads.
 
 Pure stdlib (Python 3.9+), reaching no tracker: it reads a title, a body, labels and comment bodies as text, so the
-gatekeeper's `lint-issue` verb and any tracker's adapter import it alike. It imports only its siblings `denylist.py`
-(HYG-001) and `folding.py` (the folded comments it writes), loaded by path.
+gatekeeper's `lint-issue` verb and any tracker's adapter import it alike. It imports only its sibling `lint_core.py`,
+loaded by path: what it shares with pr_lint.py (headings, findings, the sticky comment, the policy modes).
 
 Two stages: `intent` (hygiene, a title and a body, labels) and `spec` (the size-tiered canonical spec); `auto` reads
 `spec` when the item carries `approved:spec` or a `size:*` label, has a `## Spec` comment, or its text has an
 `Acceptance` or `Before merge` heading. `lint()` returns a Result; `payload()` its JSON for the Stage 2 verifier. The
 rules, by id:
 
-    HYG-001  the text names a term of the deny list (LOOP_DENY_LIST; an Omnigent session link is let through)
+    HYG-001  the text names a term of the deny list (LOOP_DENY_LIST; a chat link is let through)
     HYG-002  public_repo_hygiene: a local user path or a private hostname or address outside a fenced block
     HYG-003  unedited placeholder text (a TODO, TBD or <...> line), or a required section left empty
     LBL-001  with the tracker's labels: exactly one known kind:* and at least one known area:* (warning in intent)
@@ -17,12 +17,16 @@ rules, by id:
     LBL-003  creating: approved:spec is an owner's approval, never set at creation
     INT-001  a title of at least 10 characters
     INT-002  a body saying something
+    INT-003  (warning) an imperative title: its clause after an optional `<area>:` and `Exx-yy ·` opens with a verb
+             of IMPERATIVES; a `Flaky:` or `Nightly red` title is exempt
     SPEC-001 the canonical headings of the spec's size (Problem, Solution, Acceptance with Before and After merge,
              Out of Scope; size:M and size:L also Implementation Decisions and Testing Decisions)
     SPEC-002 every Before merge bullet ends with its check, or is Manual: with its Evidence:
     SPEC-003 After merge says none or lists what happens after merge
     SPEC-004 with a signoff policy: a Sign-off: owner or Sign-off: none line
     SPEC-005 a body opening with a Part of #<n> (row <name>) line writes it as the gatekeeper's ROW reads it
+    FRM-001  kind:enhancement of size:M, L or XL: a Framing section with its Prior Art / Adopt-vs-Build, Generalization &
+             Boundary and YAGNI points, each saying something (kind:bug, size:XS and size:S are exempt)
     SPEC-006 (warning) every Before merge bullet cites the same one meta or lint check on a non-doc change
 
 Exempt: a `wayfinder:*` item, and one carrying a label or kind the policy's `exempt_labels` or `exempt_kinds` names.
@@ -44,30 +48,34 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 STAGES = ("intent", "spec", "auto")
-ERROR, WARNING = "error", "warning"
 READY, EPIC, DOCS = "approved:spec", "epic", "kind:documentation"
 SIZES = ("size:XS", "size:S", "size:M", "size:L", "size:XL")
 TIERED = {"size:M", "size:L"}
+# FRM-001: the kind and sizes whose spec frames the ask before it proposes a build; a bug of any size never does
+ENHANCEMENT, BUG = "kind:enhancement", "kind:bug"
+FRAMED = TIERED | {"size:XL"}
 # the sticky comment lint-issue keeps on an item: found by this marker on its first line, edited in place
 STICKY = "<!-- issue-lint -->"
 VERDICT_HEADING = "Spec Verdict"
 
 
-def _sibling(name: str) -> ModuleType:
-    """Sibling `<name>.py`, loaded by path under its own module name, so this file imports cleanly from any caller."""
-    key = f"issue_lint_{name}"
-    if key in sys.modules:
-        return sys.modules[key]
-    spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name(f"{name}.py"))
+def _core() -> ModuleType:
+    """lint_core.py, loaded by path under this module's own name, so this file imports cleanly from any caller."""
+    spec = importlib.util.spec_from_file_location(
+        f"{__name__}_lint_core", Path(__file__).with_name("lint_core.py")
+    )
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    sys.modules[key] = module
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-denylist = _sibling("denylist")
-folding = _sibling("folding")
+core = _core()
+denylist, folding = core.denylist, core.folding
+ERROR, WARNING, COMMENT, HEADING = core.ERROR, core.WARNING, core.COMMENT, core.HEADING
+Violation, Findings = core.Violation, core.Findings
+strip_banner, unfenced, report_lines = core.strip_banner, core.unfenced, core.report_lines
 
 # the gatekeeper's migration row line (gatekeeper.py's ROW, which a test keeps this equal to)
 ROW = re.compile(r"\A\s*Part of #(\d+) \(row ([^)\n]+)\)", re.IGNORECASE)
@@ -77,10 +85,7 @@ ROW_LIKE = re.compile(r"\A\s*Part of\b[^\n]*\(\s*row\b", re.IGNORECASE)
 SIGNOFF = re.compile(
     r"^[ \t>*-]*\**Sign-off\**:?\**[ \t]*`?(owner|none)\b", re.MULTILINE | re.IGNORECASE
 )
-BANNER = re.compile(r"\A\s*> 🤖 AI[^\n]*\n\s*")
-COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
-HEADING = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t#]*$")
+RULE = re.compile(r"^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 BULLET = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?(.*)$")
 
 # canonical section names, by the heading text that names them (lower case)
@@ -89,6 +94,7 @@ CANONICAL = {
     "problem statement": "Problem",
     "solution": "Solution",
     "outcome": "Outcome",
+    "framing": "Framing",
     "acceptance": "Acceptance",
     "out of scope": "Out of Scope",
     "implementation decisions": "Implementation Decisions",
@@ -139,34 +145,61 @@ EVIDENCE = re.compile(r"\bEvidence\**:", re.IGNORECASE)
 META = re.compile(
     r"lint|check-fast|check:fast|ruff|format|test_skill_|test_meta|pre-?commit", re.IGNORECASE
 )
+# FRM-001: the points a `## Framing` section makes, each on a line that opens with its name as a bullet, a heading or
+# bold text, or that has a colon, so a wrapped sentence that only mentions a name opens no point
+FRAMING = (
+    (
+        "Prior Art / Adopt-vs-Build",
+        re.compile(r"prior[- ]art\b|adopt[- ](?:vs\.?|or)[- ]build\b", re.IGNORECASE),
+    ),
+    (
+        "Generalization & Boundary",
+        re.compile(r"generali[sz]ation\b|boundar(?:y|ies)\b", re.IGNORECASE),
+    ),
+    ("YAGNI", re.compile(r"yagni\b", re.IGNORECASE)),
+)
+POINT = re.compile(r"^[ \t]*((?:#{1,6}[ \t]+|(?:[-*+]|\d+[.)])[ \t]+)?[*_`]*)(.*)$")
+# the point's own name, where no colon ends it: what follows is what the point says
+POINT_NAME = re.compile(
+    r"^(?:(?:prior|art|adopt|vs|or|build|generali[sz]ation|boundar(?:y|ies)|yagni|and|check)\b|[\W_])+",
+    re.IGNORECASE,
+)
 # titles the loop files itself, which pass intent on hygiene alone
 AUTOFILED = re.compile(r"^\s*(?:Flaky:|Nightly red\b)", re.IGNORECASE)
 
+# INT-003: what precedes a title's clause (a ticket number as `E18 —` or `E07-03 ·`, then an `<area>:` of one word)
+TITLE_PREFIX = re.compile(r"^\s*(?:E\d+(?:-\d+)?\s*[·—–-]\s*)?(?:[^\s:]+:\s+)?")
+# the verbs a title may open with: a repair verb for a bug, a build or change verb for the rest. A verb this lacks is
+# added here; one that mostly opens a title as a noun (`client`, `state`) stays out
+IMPERATIVES = frozenset(
+    """accept add adopt advise align allow answer apply archive attach audit automate avoid backfill backport batch
+    block bound break build bump cache cap capture carry centralize change check choose claim clarify clean
+    clear close collapse collect combine compare compress compute configure confirm connect consolidate convert
+    copy correct count cover create cut deduplicate default defer define delegate delete deliver deny deprecate
+    derive describe detach detect disable discard dispatch display do document downgrade drop emit enable encode
+    end enforce ensure escalate exclude exempt exit expand expire explain expose extend extract fail fetch file
+    fill filter finish fix flag fold follow forbid force format forward free gate generate give group guard
+    handle harden hide hold honor honour ignore implement import improve include increase index inform
+    initialize inject inline insert install integrate introduce investigate isolate judge keep kill land launch
+    let lift limit link lint list load lock log lower make mark mask match measure merge migrate mirror move
+    name narrow never normalize notify offer omit onboard open opt optimize order overhaul own package paginate
+    park parse pass persist pick pin place plan poll port post prefer prepare preserve prevent print probe
+    promote prompt propagate protect prove provide prune publish pull push put query queue quote raise rank rate
+    reach read reap rebase rebuild recheck reclaim record recover redact reduce refactor reflect refresh refuse
+    regenerate register reject relax release rely remind remove rename render reopen reorder repair replace
+    report reproduce require rerun research reserve reset resolve respect restart restore restrict resume
+    rethink retire retry return reuse reveal revert review revisit reword rework rewrite rotate route run
+    sandbox save say scaffold scan schedule scope seed select send separate serialize serve set settle shard
+    share shift ship shorten show shrink sign simplify skip slim sort spawn spec speed split stabilize stage
+    stamp standardize start stop store stream streamline strip stub submit support suppress surface swap switch
+    sync tag take teach tell terminate test throttle tidy tighten time track treat trigger trim trust try tune
+    turn unblock uncap unify uninstall unpin update upgrade upload use validate vendor verify wait wake warn
+    watch wire wrap write""".split()  # noqa: SIM905  # one word per element would be 250 lines
+)
+
 
 @dataclass
-class Violation:
-    rule: str
-    severity: str
-    message: str
-    section: str | None = None
-    # the message as a public comment may say it: no deny-list term, path, host or quoted text of the item (`shown`)
-    public: str | None = None
-
-    @property
-    def shown(self) -> str:
-        return self.public if self.public is not None else self.message
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "rule": self.rule,
-            "severity": self.severity,
-            "message": self.message,
-            "section": self.section,
-        }
-
-
-@dataclass
-class Result:
+class Result(Findings):  # type: ignore[valid-type, misc]  # a class of a module loaded by path
     stage: str
     labels: list[str]
     spec_source: str
@@ -177,42 +210,13 @@ class Result:
     exempt: str | None = None
 
     @property
-    def errors(self) -> list[Violation]:
-        return [v for v in self.violations if v.severity == ERROR]
-
-    @property
-    def warnings(self) -> list[Violation]:
-        return [v for v in self.violations if v.severity == WARNING]
-
-    @property
-    def ok(self) -> bool:
-        return not self.errors
-
-    @property
     def spec_sha256(self) -> str:
         """The hex digest gatekeeper.py's texted() names the spec by: its text as stored, line ends made \\n."""
         return sha256(self.spec_text)
 
-    def add(
-        self,
-        rule: str,
-        message: str,
-        severity: str = ERROR,
-        section: str | None = None,
-        public: str | None = None,
-    ) -> None:
-        self.violations.append(Violation(rule, severity, message, section, public))
-
 
 def sha256(text: str) -> str:
     return hashlib.sha256(text.replace("\r\n", "\n").encode()).hexdigest()
-
-
-def strip_banner(text: str) -> str:
-    """The text with line ends made `\\n` and without a leading `> 🤖 AI` line, trailing words included
-    (github-tracker's marker of an agent's text). gatekeeper.py's headed() reads a comment's heading through
-    first_line(), so the two never pick different `## Spec` comments."""
-    return BANNER.sub("", text.replace("\r\n", "\n"), count=1)
 
 
 def first_line(text: str) -> str:
@@ -226,29 +230,6 @@ def spec_comment(comments: Iterable[str]) -> str | None:
     return found[-1] if found else None
 
 
-def unfenced(text: str) -> list[str]:
-    """`text`'s lines with each line of a fenced code block (``` or ~~~, its fence lines too) blanked."""
-    lines: list[str] = []
-    fence: str | None = None
-    for line in text.split("\n"):
-        mark = FENCE.match(line)
-        if fence is not None:
-            if (
-                mark
-                and mark[1][0] == fence[0]
-                and len(mark[1]) >= len(fence)
-                and not mark[2].strip()
-            ):
-                fence = None
-            lines.append("")
-        elif mark:
-            fence = mark[1]
-            lines.append("")
-        else:
-            lines.append(line)
-    return lines
-
-
 def canonical(heading: str) -> str | None:
     name = re.sub(r"[*_`]", "", heading).strip().rstrip(":").strip().lower()
     return CANONICAL.get(name)
@@ -258,13 +239,17 @@ def parse_sections(text: str) -> dict[str, str]:
     """The canonical sections of a spec, each name's text. A heading outside fenced code names a section at any level
     (`### Problem` from an issue form, `## Before merge` written flat, which implies `Acceptance`); an unknown heading
     deeper than the section it sits in stays part of it, one at its level or above ends it. A leading AI banner is
-    skipped."""
+    skipped. A thematic break (`---`, `***`, `___`) outside fenced code ends the section, so a trailing footer after
+    one is not part of it."""
     raw = strip_banner(text).split("\n")
     shown = unfenced("\n".join(raw))
     sections: dict[str, list[str]] = {}
     current: str | None = None
     level = 0
     for line, plain in zip(raw, shown):
+        if RULE.match(plain):
+            current = None
+            continue
         head = HEADING.match(plain)
         if head:
             depth, name = len(head[1]), canonical(head[2])
@@ -376,6 +361,7 @@ def lint(
         if found is None and not meaningful(strip_banner(body)):
             result.add("INT-002", "the body is empty: say the problem or the context")
         labels_rule(result, tracker_labels, strict)
+    title_rule(result, title)
     if creating and READY in names:
         result.add(
             "LBL-003", f"`{READY}` is the owner's approval: an item is never created with it"
@@ -389,6 +375,7 @@ def lint(
         )
     if stage == "spec":
         (epic_profile if EPIC in names else spec_rules)(result, policy)
+        framing_rule(result)
     return result
 
 
@@ -412,7 +399,7 @@ def hygiene(
     if policy.get("public_repo_hygiene"):
         for where, text in texts:
             for number, line in enumerate(unfenced(text), 1):
-                line = denylist.SESSION_LINK.sub(" ", line)
+                line = denylist.CHAT_LINK.sub(" ", line)
                 for kind, pattern in PRIVATE:
                     if hit := pattern.search(line):
                         result.add(
@@ -434,6 +421,22 @@ def hygiene(
             )
 
 
+def title_rule(result: Result, title: str) -> None:
+    """INT-003, a warning: the title's clause opens with an imperative verb, so it names the change to make. An empty
+    title is INT-001's alone."""
+    if not title.strip() or AUTOFILED.match(title):
+        return
+    clause = title[TITLE_PREFIX.match(title).end() :]  # type: ignore[union-attr]  # every part is optional
+    first = re.match(r"(?:[Rr]e-)?([A-Za-z]+)(?![\w'])", clause.strip())
+    if first is None or first[1].lower() not in IMPERATIVES:
+        result.add(
+            "INT-003",
+            "the title opens with no imperative verb: name the change to make, as `<area>: <Verb> ...` (`Fix` or"
+            " `Stop` for a bug, `Add` or `Support` for the rest)",
+            WARNING,
+        )
+
+
 def labels_rule(result: Result, known: Mapping[str, set[str]] | None, strict: bool) -> None:
     """LBL-001: exactly one `kind:*` and at least one `area:*`, each a label the tracker knows; with no tracker only
     an epic is held to it, by prefix. An error in `spec` or `strict`, a warning in `intent`."""
@@ -450,12 +453,57 @@ def labels_rule(result: Result, known: Mapping[str, set[str]] | None, strict: bo
         )
     if not areas:
         result.add("LBL-001", "an item needs at least one `area:*` label", severity)
+    hierarchy_kinds = {"kind:goal", "kind:promise", "kind:epic"}
     if known is not None and (
-        unknown := [name for name in kinds if name not in known.get("category", set())]
+        unknown := [
+            name
+            for name in kinds
+            if name not in known.get("category", set()) and name not in hierarchy_kinds
+        ]
         + [name for name in areas if name not in known.get("component", set())]
     ):
         result.add(
             "LBL-001", f".gatekeeper.yml's `tracker:` knows no label {', '.join(unknown)}", severity
+        )
+
+
+def framing_due(labels: Iterable[str]) -> bool:
+    """Whether an item's spec owes its framing: `kind:enhancement` of `size:M`, `size:L` or `size:XL`, never a
+    `kind:bug`. The one test of it: FRM-001 and the loop's spec challenge both ask here."""
+    names = set(labels)
+    return ENHANCEMENT in names and BUG not in names and bool(FRAMED & names)
+
+
+def framing_gaps(section: str) -> list[str]:
+    """The FRAMING points a `## Framing` section lacks, or names and says nothing under."""
+    said: dict[str, str] = {}
+    current: str | None = None
+    for line in unfenced(COMMENT.sub("", section)):
+        point = POINT.match(line)
+        assert point  # every line matches: each part of POINT may be empty
+        opens = next((name for name, named in FRAMING if named.match(point[2])), None)
+        if opens is not None and (point[1] or ":" in line):
+            _, colon, rest = point[2].partition(":")
+            current, line = opens, rest if colon else POINT_NAME.sub("", point[2])
+        if current is not None:
+            said[current] = said.get(current, "") + line
+    return [name for name, _ in FRAMING if not re.search(r"\w", said.get(name, ""))]
+
+
+def framing_rule(result: Result) -> None:
+    """FRM-001: a spec that owes its framing (framing_due) has a `## Framing` section making each FRAMING point."""
+    if not framing_due(result.labels):
+        return
+    gaps = framing_gaps(result.sections.get("Framing", ""))
+    if gaps:
+        where = (
+            "`## Framing` lacks" if "Framing" in result.sections else "the spec lacks `## Framing`:"
+        )
+        result.add(
+            "FRM-001",
+            f"{where} {', '.join(gaps)} (a `{ENHANCEMENT}` of size M or up says each on a bullet or subsection"
+            " opening with that name)",
+            section="Framing",
         )
 
 
@@ -581,14 +629,6 @@ def payload(result: Result, item: Any = None, spec_sha256: str | None = None) ->
     }
 
 
-def report_lines(result: Result, public: bool = False) -> list[str]:
-    """One line per violation, errors first; `public`, each as a public comment may say it (Violation.shown)."""
-    return [
-        f"{v.severity} {v.rule}: {v.shown if public else v.message}"
-        for v in result.errors + result.warnings
-    ]
-
-
 def format_comment(result: Result, spec_sha256: str | None = None) -> str:
     """The sticky comment: the marker, a one-line state and its summary, then the spec's digest and every violation
     folded (folding.py)."""
@@ -599,20 +639,12 @@ def format_comment(result: Result, spec_sha256: str | None = None) -> str:
         heading = f"Issue lint ({result.stage}): passed"
         summary = "No violations." if result.exempt is None else f"Exempt: `{result.exempt}`."
     digest = f"Spec: sha256 {spec_sha256 or result.spec_sha256}"
-    details = "\n".join([digest, *(f"- {line}" for line in report_lines(result, public=True))])
-    try:  # a public message never names a listed term; a label or a reason might, so the rule ids alone then
-        denylist.check(heading + "\n" + summary + "\n" + details)
-    except denylist.Denied:
-        summary = "A label or an exemption names a term of the deny list: run lint-issue locally for the details."
-        details = "\n".join(
-            [digest, *(f"- {v.severity} {v.rule}" for v in result.errors + result.warnings)]
-        )
-    return folding.fold(f"{STICKY}\n{heading}", summary, details)
+    return core.sticky(STICKY, heading, summary, result, [digest])
 
 
 def is_sticky(body: str) -> bool:
     """Whether a comment is lint-issue's sticky one."""
-    return strip_banner(body or "").lstrip().startswith(STICKY)
+    return core.is_sticky(STICKY, body)
 
 
 VERDICT = re.compile(rf"^{VERDICT_HEADING} \((.+?), pass (\d+)\)$")

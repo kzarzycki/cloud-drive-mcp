@@ -171,7 +171,7 @@ def trusted_gate(head: str) -> tuple[int, str]:
 
 def run_gate(head: str, plan=None) -> str:
     """The raw output of the gate's own steps run on `head`'s checkout now, by the gatekeeper's own step runner
-    (`ran_step`: the step's environment, `gate_env`, and the host gate slot) and its own cleanliness rule
+    (`ran_step`: the step's environment, `gate_env`, and `GATEKEEPER_RUN_PREFIX`) and its own cleanliness rule
     (`checkout_state`, taken before and after every step, as `run_steps` does). The output is bound to the head and
     to the gate the base's policy defines (`gate_plan`). A CI job that reused a record ran nothing, so no log fetched
     from one counts. A step that fails or changes the checkout is refused; a step that may not run here is named."""
@@ -387,6 +387,7 @@ def verdict(
         f"VERDICT: {counts['blocker']} blocker, {counts['major']} major, {counts['minor']} minor",
         f"SATISFIED: {'yes' if satisfied else 'no'}",
         f"Risk: {review.get('risk', 'high — not rated by the review')}",
+        *([f"Door: {review['door']}"] if review.get("door") else []),
     ]
     return "\n".join(lines) + "\n", None
 
