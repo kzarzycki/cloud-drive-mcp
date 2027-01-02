@@ -1,7 +1,13 @@
 #!/bin/sh
 # gh-quota's logging shim: installed ahead of the real gh on PATH, it appends one line per call to a local log and
 # then execs the real gh with the same arguments, stdin, stdout and stderr, so gh's output and exit code never change
-# and the shim makes no API call of its own. A failure to log never stops the call.
+# (except on macOS when the login keychain is locked and no token env var or plain-text hosts.yml token is set, where
+# the guard refuses with exit 1 instead of hanging in securityd; #5836) and the shim makes no GitHub call of its own.
+# A failure to log never stops the call.
+# A PR created inside an Omnigent session (`gh pr create`, or `gh api` POST repos/O/R/pulls) is recorded on that
+# session's `omni.pr` label through omnigent-agents' `own-pr`, so a helper that opens its PR after it started is still
+# tied to it. Outside a session, or on a terminal, nothing is recorded; a failed record warns on stderr and keeps gh's
+# exit code. Driver: $GH_QUOTA_OMNIGENT, else the copy `install` found beside this skill, else one under $HOME.
 #
 # Line (tab-separated): UTC time, host, session ids (OMNIGENT_* only), cwd, parent command, gh arguments.
 # Arguments are cut to 400 characters; GitHub tokens, Authorization headers, secret and variable values and token-,
@@ -9,19 +15,44 @@
 # Log: $GH_QUOTA_LOG, else ${XDG_STATE_HOME:-$HOME/.local/state}/gh-quota/calls.log.
 # Real gh: $GH_QUOTA_REAL, else the first gh on PATH that is not this file, another copy of it, or a version
 # manager's shim (mise, asdf, rtx): those fall back to the next gh on PATH, which is this shim, and loop.
+# macOS keychain guard: $GH_QUOTA_KEYCHAIN_TIMEOUT (default 5s), $GH_QUOTA_KEYCHAIN_BACKOFF (default 60s), and
+# $GH_QUOTA_KEYCHAIN_LOCK_FILE (default ${XDG_STATE_HOME:-$HOME/.local/state}/gh-quota/keychain-locked, shared with
+# cloud-run's claude_environments.py). Unexpected errors in the guard fail open to the real gh.
 # A call that re-enters this shim at the same process id (a shim that execs) is not logged a second time.
+# A gh that is a script may be a launcher that looks gh up on PATH again and so calls back into this shim (#5373). It
+# runs with every copy of the shim's folder off its PATH; should it call back anyway, the call is not logged again and
+# goes to a gh not tried yet; a chain more than 8 shims deep is refused.
+
+installed_driver= # set by `gh_quota.py install`
 
 self=$0
 case $self in */*) ;; *) self=$(command -v -- "$0") ;; esac
 here=$(cd "$(dirname "$self")" 2>/dev/null && pwd -P)/$(basename "$self")
 
+depth=${GH_QUOTA_DEPTH:-0}
+case $depth in '' | *[!0-9]*) depth=0 ;; esac
+if [ "$depth" -ge 8 ]; then
+	echo "gh-quota shim: $depth gh calls deep: a gh wrapper on PATH keeps calling back into $here; set GH_QUOTA_REAL to the real gh" >&2
+	exit 127
+fi
+
+nl='
+'
+# the scripts this chain of calls has already run, so a call that comes back goes on to the next gh
+tried=${GH_QUOTA_TRIED:-}
+was_tried() { case "$nl$tried$nl" in *"$nl$1$nl"*) return 0 ;; esac; return 1; }
+is_shim() { head -c 120 "$1" 2>/dev/null | grep -q "gh-quota's logging shim"; }
+canonical() { printf '%s/gh' "$(cd "$1" 2>/dev/null && pwd -P)"; }
+
 real=${GH_QUOTA_REAL:-}
+[ -n "$real" ] && was_tried "$real" && real=
 if [ -z "$real" ]; then
+	again=
 	ifs=$IFS
 	IFS=:
 	for dir in $PATH; do
 		[ -n "$dir" ] && [ -x "$dir/gh" ] && [ ! -d "$dir/gh" ] || continue
-		cand=$(cd "$dir" 2>/dev/null && pwd -P)/gh
+		cand=$(canonical "$dir")
 		[ "$cand" = "$here" ] && continue
 		# a version manager's shim directory, as spelled on PATH or after symlinks
 		case $dir/ in */mise/shims/* | */.asdf/shims/* | */asdf/shims/* | */.rtx/shims/* | */rtx/shims/*) continue ;; esac
@@ -29,18 +60,31 @@ if [ -z "$real" ]; then
 		# a gh that is a link to the version manager's own binary
 		case $(readlink "$cand" 2>/dev/null) in */mise | */asdf | */rtx) continue ;; esac
 		# a second copy of the shim (another install) is skipped too
-		head -c 120 "$cand" 2>/dev/null | grep -q "gh-quota's logging shim" && continue
+		is_shim "$cand" && continue
+		if was_tried "$dir/gh"; then
+			[ -n "$again" ] || again=$dir/gh
+			continue
+		fi
 		real=$dir/gh
 		break
 	done
 	IFS=$ifs
+	# every gh left was tried: a gh run by gh itself (an alias or extension) takes the first again, the depth bounds it
+	[ -n "$real" ] || real=$again
 fi
 if [ -z "$real" ]; then
 	echo "gh-quota shim: no real gh on PATH after $here" >&2
 	exit 127
 fi
 
-if [ "${GH_QUOTA_LOGGED:-}" != "$$" ]; then {
+# a script coming back with the arguments it was handed is one call, already logged
+back=
+if [ "$depth" -gt 0 ] && [ -n "${GH_QUOTA_ARGS:-}" ] &&
+	[ "$GH_QUOTA_ARGS" = "$(printf '%s\n' "$@" | cksum)" ]; then
+	back=1
+fi
+
+if [ -z "$back" ] && [ "${GH_QUOTA_LOGGED:-}" != "$$" ]; then {
 	log=${GH_QUOTA_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/gh-quota/calls.log}
 	mkdir -p "$(dirname "$log")" 2>/dev/null
 	now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -100,5 +144,338 @@ if [ "${GH_QUOTA_LOGGED:-}" != "$$" ]; then {
 } 2>/dev/null; fi
 GH_QUOTA_LOGGED=$$
 export GH_QUOTA_LOGGED
+GH_QUOTA_DEPTH=$((depth + 1))
+export GH_QUOTA_DEPTH
 
+# A script runs without the shim on its PATH; a binary keeps it, so a gh it runs itself (an extension) is counted
+path=$PATH
+if [ "$(head -c 2 "$real" 2>/dev/null)" = '#!' ]; then
+	GH_QUOTA_TRIED=$tried${tried:+$nl}$real
+	GH_QUOTA_ARGS=$(printf '%s\n' "$@" | cksum)
+	export GH_QUOTA_TRIED GH_QUOTA_ARGS
+	path=
+	sep=
+	ifs=$IFS
+	IFS=:
+	set -f
+	for dir in $PATH; do
+		if [ -x "${dir:-.}/gh" ] && { [ "$(canonical "${dir:-.}")" = "$here" ] || is_shim "${dir:-.}/gh"; }; then
+			continue
+		fi
+		path=$path$sep$dir
+		sep=:
+	done
+	set +f
+	IFS=$ifs
+else
+	unset GH_QUOTA_ARGS
+fi
+
+# whether this call creates a PR: `pr create` (or its alias `pr new`), or a POST to a repository's pulls
+creates_pr() {
+	first= second= route= method= fields= skip=
+	for word in "$@"; do
+		if [ -n "$skip" ]; then
+			[ "$skip" = method ] && method=$word
+			skip=
+			continue
+		fi
+		case $word in
+		--dry-run | --dry-run=true | --web | --web=true | --help) return 1 ;;
+		-w | -h) [ "$first" = pr ] && return 1 ;;
+		-X | --method) skip=method ;;
+		-X?*)
+			method=${word#-X}
+			method=${method#=}
+			;;
+		--method=*) method=${word#*=} ;;
+		-f) [ "$first" = pr ] || fields=1 skip=1 ;; # `pr create -f` is --fill, which takes no value
+		-F | --field | --raw-field | --input) fields=1 skip=1 ;;
+		-f?* | -F?* | --field=* | --raw-field=* | --input=*) fields=1 ;;
+		-R | --repo | -H | --header | -q | --jq | -t | --template | -p | --preview | --hostname | --cache) skip=1 ;;
+		-*) ;;
+		*)
+			if [ -z "$first" ]; then
+				first=$word
+			elif [ -z "$second" ]; then
+				second=$word
+			fi
+			;;
+		esac
+	done
+	case $first in
+	pr) case $second in create | new) ;; *) return 1 ;; esac ;;
+	api)
+		case $method in '') [ -n "$fields" ] || return 1 ;; [Pp][Oo][Ss][Tt]) ;; *) return 1 ;; esac
+		route=${second#/}
+		case $route in repos/*/*/pulls/*) return 1 ;; repos/*/*/pulls) ;; *) return 1 ;; esac
+		;;
+	*) return 1 ;;
+	esac
+}
+
+# the created PR as owner/repo#N, from gh's output: its link alone on a line, else the response's own url, which comes
+# before any text in it (a quote inside a title or body is escaped, so a link there never matches)
+created_pr() {
+	sed -nE 's#^https?://[^/[:space:]]+/([^/[:space:]]+/[^/[:space:]]+)/pull/([0-9]+)[[:space:]]*$#\1\#\2#p' "$1" | tail -n 1 | grep . && return
+	grep -Eo '"(html_)?url": ?"https?://[^"[:space:]]+/pulls?/[0-9]+"' "$1" | head -n 1 |
+		sed -E 's#.*/([^/]+/[^/]+)/pulls?/([0-9]+)"$#\1\#\2#'
+}
+
+omnigent_driver() {
+	for found in "${GH_QUOTA_OMNIGENT:-}" "$installed_driver" \
+		"$HOME"/.agents/skills/omnigent-agents/scripts/omnigent_agent.py \
+		"$HOME"/.claude/skills/omnigent-agents/scripts/omnigent_agent.py \
+		"$HOME"/pack/omnigent/skills/omnigent-agents/scripts/omnigent_agent.py; do
+		[ -f "$found" ] && printf '%s' "$found" && return
+	done
+}
+
+# On macOS, when no token env var is set and hosts.yml has no plain-text oauth_token for github.com, gh itself invokes
+# `security find-generic-password -w` with no timeout; a locked login keychain wedges securityd (#5836).
+# Skipped immediately on non-Darwin systems, commands that need no keychain read, or when a token is already supplied.
+if [ -z "$back" ] && [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+	kc_skip=
+	case "${1:-}" in
+	--version | version | --help | -h | help | config | completion) kc_skip=1 ;;
+	auth) [ "${2:-}" = login ] && kc_skip=1 ;;
+	esac
+	if [ -z "$kc_skip" ]; then
+		kc_i=0
+		for kc_arg in "$@"; do
+			kc_i=$((kc_i + 1))
+			case "$kc_arg" in
+			--) break ;;
+			--help)
+				kc_skip=1
+				break
+				;;
+			-h)
+				if [ "$kc_i" -eq "$#" ]; then
+					kc_skip=1
+					break
+				fi
+				;;
+			esac
+		done
+	fi
+	if [ -z "$kc_skip" ] && [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+		gh_hosts=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml
+		has_plain_token=
+		if [ -f "$gh_hosts" ] && awk '
+			/^"?github\.com"?[[:space:]]*:/ { in_gh = 1; next }
+			/^[^[:space:]#]/ { in_gh = 0; next }
+			in_gh && /^[[:space:]]+oauth_token:[[:space:]]*[^[:space:]#]+/ { found = 1; exit 0 }
+			END { exit !found }
+		' "$gh_hosts" 2>/dev/null; then
+			has_plain_token=1
+		fi
+		if [ -z "$has_plain_token" ] && command -v security >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+			kc_lock=${GH_QUOTA_KEYCHAIN_LOCK_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/gh-quota/keychain-locked}
+			kc_timeout=${GH_QUOTA_KEYCHAIN_TIMEOUT:-5}
+			kc_backoff=${GH_QUOTA_KEYCHAIN_BACKOFF:-60}
+			kc_msg=$(
+				python3 - "$kc_lock" "$kc_timeout" "$kc_backoff" 2>/dev/null <<'PY'
+import fcntl, math, os, signal, subprocess, sys, time
+from pathlib import Path
+
+LOCKED_EXIT = 75
+
+def _read_remaining(lock: Path, backoff: float, now: float) -> tuple[float, float]:
+    try:
+        recorded = float(lock.read_text().strip())
+    except (OSError, ValueError):
+        return 0.0, 0.0
+    if not math.isfinite(recorded) or recorded <= 0.0 or recorded > now + 1.0:
+        return 0.0, 0.0
+    remaining = recorded + backoff - now
+    if remaining <= 0.0:
+        return 0.0, 0.0
+    return remaining, max(0.0, now - recorded)
+
+def _write_lock(lock: Path, now: float) -> None:
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(f"{now!r}\n")
+    except OSError:
+        pass
+
+def _acquire_probe_lock(probe_fd: int, wait_limit: float) -> bool:
+    try:
+        last_progress = os.fstat(probe_fd).st_mtime_ns
+    except OSError:
+        last_progress = 0
+    deadline = time.monotonic() + wait_limit
+    while True:
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            try:
+                mtime = os.fstat(probe_fd).st_mtime_ns
+            except OSError:
+                mtime = last_progress
+            if mtime != last_progress:
+                last_progress = mtime
+                deadline = time.monotonic() + wait_limit
+            elif time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+def _kill_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait()
+    except BaseException:
+        pass
+
+def main() -> int:
+    try:
+        lock = Path(sys.argv[1])
+        timeout = float(sys.argv[2])
+        backoff = float(sys.argv[3])
+    except (IndexError, ValueError):
+        return 0
+    if not math.isfinite(timeout) or timeout <= 0.0:
+        return 0
+    if not math.isfinite(backoff) or backoff < 0.0:
+        return 0
+
+    def _on_sigterm(_signum, _frame):
+        raise SystemExit(143)
+
+    def _on_sighup(_signum, _frame):
+        raise SystemExit(129)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _on_sighup)
+
+    probe_lock_path = Path(f"{lock}.probe.lock")
+    probe_fd = None
+    probe_locked = True
+    try:
+        try:
+            probe_lock_path.parent.mkdir(parents=True, exist_ok=True)
+            probe_fd = os.open(probe_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            probe_locked = _acquire_probe_lock(probe_fd, timeout + 1.0)
+        except OSError:
+            if probe_fd is not None:
+                try:
+                    os.close(probe_fd)
+                except OSError:
+                    pass
+                probe_fd = None
+
+        if not probe_locked:
+            print(
+                f"macOS login keychain is locked (timed out after {timeout + 1.0:g}s waiting for "
+                f"another keychain probe): run `security unlock-keychain` "
+                f"(or `rm {lock}` after unlocking) or set GH_TOKEN"
+            )
+            return LOCKED_EXIT
+
+        now = time.time()
+        remaining, age = _read_remaining(lock, backoff, now)
+        if remaining > 0.0:
+            print(
+                f"macOS login keychain was observed locked {int(age)}s ago "
+                f"(backing off {int(remaining) + 1}s): run `security unlock-keychain` "
+                f"and `rm {lock}`, or set GH_TOKEN"
+            )
+            return LOCKED_EXIT
+
+        proc = subprocess.Popen(
+            ["security", "find-generic-password", "-s", "gh:github.com", "-w"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_proc(proc)
+            _write_lock(lock, time.time())
+            print(
+                f"macOS login keychain is locked (timed out after {timeout:g}s waiting for `security`): "
+                f"run `security unlock-keychain` (or `rm {lock}` after unlocking) or set GH_TOKEN"
+            )
+            return LOCKED_EXIT
+        except BaseException:
+            _kill_proc(proc)
+            raise
+
+        if rc == 36:  # errSecInteractionNotAllowed
+            _write_lock(lock, time.time())
+            print(
+                f"macOS login keychain is locked (interaction not allowed): "
+                f"run `security unlock-keychain` (or `rm {lock}` after unlocking) or set GH_TOKEN"
+            )
+            return LOCKED_EXIT
+        if rc in (0, 44):  # unlocked (found or item not found)
+            try:
+                lock.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return 0
+    finally:
+        if probe_fd is not None:
+            if probe_locked:
+                try:
+                    os.utime(probe_fd, None)
+                except OSError:
+                    pass
+            try:
+                os.close(probe_fd)
+            except OSError:
+                pass
+
+try:
+    sys.exit(main())
+except KeyboardInterrupt:
+    sys.exit(130)
+PY
+			)
+			kc_rc=$?
+			if [ "$kc_rc" -eq 75 ]; then
+				echo "gh-quota shim: $kc_msg" >&2
+				exit 1
+			elif [ "$kc_rc" -eq 129 ] || [ "$kc_rc" -eq 130 ] || [ "$kc_rc" -eq 143 ]; then
+				exit "$kc_rc"
+			fi
+		fi
+	fi
+fi
+
+if [ -z "$back" ] && [ -n "${OMNIGENT_SESSION_ID:-}${OMNIGENT_TERMINAL_LAUNCH_SESSION_ID:-}${OMNIGENT_RUNNER_PRIMARY_SESSION_ID:-}" ] &&
+	[ ! -t 1 ] && creates_pr "$@" && out=$(mktemp 2>/dev/null); then
+	trap 'rm -f "$out"' EXIT
+	(PATH=$path && export PATH && exec "$real" "$@") >"$out"
+	code=$?
+	cat "$out"
+	if [ $code = 0 ]; then
+		ref=$(created_pr "$out")
+		driver=$(omnigent_driver)
+		if [ -z "$ref" ]; then
+			why="gh's output names no PR"
+		elif [ -z "$driver" ]; then
+			why="no omnigent-agents skill found"
+		else
+			why=$(python3 "$driver" own-pr "$ref" 2>&1 </dev/null >/dev/null) && why= || why=${why:-own-pr failed}
+		fi
+		[ -z "$why" ] || echo "gh-quota shim: PR ${ref:-created} not recorded on this Omnigent session's omni.pr label ($why): run omnigent-agents' \`omnigent_agent.py own-pr ${ref:-owner/repo#N}\`" >&2
+	fi
+	exit $code
+fi
+
+PATH=$path
+export PATH
 exec "$real" "$@"
